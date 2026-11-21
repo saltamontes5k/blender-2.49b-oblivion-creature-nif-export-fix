@@ -359,7 +359,9 @@ class NifConfig:
         EXPORT_FORCEDDS = True, # force dds extension on texture files
         EXPORT_SKINPARTITION = True, # generate skin partition
         EXPORT_BONESPERVERTEX = 4,
-        EXPORT_BONESPERPARTITION = 32,
+        # Oblivion hardware skinning reserves 54 vertex constants (c31..c84)
+        # for BoneMatrix3, i.e. 18 3x4 bone matrices per partition.
+        EXPORT_BONESPERPARTITION = 18,
         EXPORT_PADBONES = False,
         EXPORT_STRIPIFY = True,
         EXPORT_STITCHSTRIPS = False,
@@ -875,7 +877,7 @@ class NifConfig:
             self.draw_number(
                 text = "Max Bones",
                 event_name = "EXPORT_BONESPERPARTITION",
-                min_val = 4, max_val = 32,
+                min_val = 4, max_val = 18,
                 callback = self.update_bones_per_partition,
                 num_items = 3, item = 2)
             self.draw_y_sep()
@@ -1386,7 +1388,7 @@ class NifConfig:
                 self.config["EXPORT_STRIPIFY"] = True
                 self.config["EXPORT_STITCHSTRIPS"] = True
                 self.config["EXPORT_FLATTENSKIN"] = True
-                self.config["EXPORT_BONESPERPARTITION"] = 32
+                self.config["EXPORT_BONESPERPARTITION"] = 18
                 self.config["EXPORT_BONESPERVERTEX"] = 4
                 self.config["EXPORT_SKINPARTITION"] = True
                 # oblivion specific settings

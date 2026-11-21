@@ -201,6 +201,26 @@ class NifExport(NifImportExport):
         # shortcut to export logger
         self.logger = logging.getLogger("niftools.blender.export")
 
+        # Normalize skinning config once, up front.
+        # Oblivion's Lighting30 vertex constants reserve c31..c84 (54
+        # registers) for BoneMatrix3, i.e. 18 3x4 bone matrices per partition.
+        # Anything larger indexes past the bone matrix array on the GPU.
+        if (self.EXPORT_VERSION in ('Oblivion', 'Fallout 3')
+            and self.EXPORT_BONESPERPARTITION > 18):
+            self.logger.warning(
+                "%d bones per partition exceeds the engine hardware limit"
+                " of 18; using 18." % self.EXPORT_BONESPERPARTITION)
+            self.EXPORT_BONESPERPARTITION = 18
+
+        # update_skin_partition raises when padbones is set but the two bone
+        # counts differ; disable it rather than aborting the whole export.
+        if (self.EXPORT_PADBONES
+            and self.EXPORT_BONESPERPARTITION != self.EXPORT_BONESPERVERTEX):
+            self.logger.warning(
+                "Pad & Sort Bones requires Max Bones == Max Bones Per Vertex;"
+                " disabling padbones.")
+            self.EXPORT_PADBONES = False
+
         # save file name
         self.filename = self.EXPORT_FILE[:]
         self.filepath = Blender.sys.dirname(self.filename)
@@ -471,6 +491,10 @@ class NifExport(NifImportExport):
                     if isinstance(block, NifFormat.NiNode) \
                         and block.name == "Bip01":
                         for bone in block.tree(block_type = NifFormat.NiNode):
+                            # export_bones may already have installed a default
+                            # controller on this bone; don't stack a second one.
+                            if bone.get_controllers():
+                                continue
                             ctrl = self.create_block("NiTransformController")
                             interp = self.create_block("NiTransformInterpolator")
 
@@ -2624,9 +2648,15 @@ class NifExport(NifImportExport):
                                 " in the mesh so they can easily be"
                                  " identified.")
 
-                        # pre-reduce vertex weights to at most 4 per vertex
-                        # (prevents weight loss during partition creation)
-                        trishape._pre_reduce_vertex_weights(4)
+                        # Pre-reduce vertex weights before partition creation.
+                        # Oblivion hardware skinning can only consume 4 blend
+                        # weights per vertex; never reduce to more than that
+                        # even if EXPORT_BONESPERVERTEX was raised in the .cfg.
+                        # Gate this to the games that use hardware skinning:
+                        # Freedom Force, for example, needs 32 weights/vertex.
+                        if self.EXPORT_VERSION in ('Oblivion', 'Fallout 3'):
+                            trishape._pre_reduce_vertex_weights(
+                                min(4, self.EXPORT_BONESPERVERTEX))
 
                         # update bind position skinning data
                         trishape.update_bind_position()
@@ -2663,8 +2693,8 @@ class NifExport(NifImportExport):
                                        "Using less than 18 bones"
                                        " per partition on Oblivion/Fallout 3"
                                        " export."
-                                       " Set it to 18 to get higher quality"
-                                       " skin partitions.")
+                                       " Set it to 18 (the engine hardware"
+                                       " limit) for best results.")
                             if lostweight > self.EPSILON:
                                 self.logger.warning(
                                     "Lost %f in vertex weights"
@@ -3092,11 +3122,14 @@ class NifExport(NifImportExport):
             self.export_matrix(bone, 'localspace', node) # rest pose
 
             # --- DEFAULT CONTROLLER FIX (for Oblivion/FO3 geometry+animation) ---
-            # Add transform controller + interpolator to EVERY bone that lacks an IPO.
-            # This prevents crashes when exporting both geometry and animation.
-            if (self.EXPORT_ANIMATION == 0 and
-                self.EXPORT_VERSION in ('Oblivion', 'Fallout 3') and
-                bone.name not in bones_ipo):
+            # Add transform controller + interpolator to every bone that ends up
+            # without one. The old EXPORT_ANIMATION == 0 guard meant bones with
+            # no IPO were still left controller-less when animation WAS being
+            # exported (the case the fix is meant to protect). Skip bones that
+            # already have a controller, e.g. one added by the skeleton pass.
+            if (self.EXPORT_VERSION in ('Oblivion', 'Fallout 3') and
+                bone.name not in bones_ipo and
+                not node.get_controllers()):
                 ctrl = self.create_block("NiTransformController", bone)
                 interp = self.create_block("NiTransformInterpolator", bone)
                 ctrl.interpolator = interp
@@ -3558,7 +3591,9 @@ class NifExport(NifImportExport):
         # bhkCollisionObject -> bhkRigidBody
         if not parent_block.collision_object:
             # note: collision settings are taken from lowerclasschair01.nif
-            if self.EXPORT_OB_LAYER == NifFormat.OblivionLayer.OL_BIPED:
+            # Use the per-object layer (which may have been overridden by the
+            # OblivionLayer Blender property above), not the global option.
+            if layer == NifFormat.OblivionLayer.OL_BIPED:
                 # special collision object for creatures
                 colobj = self.create_block("bhkBlendCollisionObject", obj)
                 colobj.flags = 9

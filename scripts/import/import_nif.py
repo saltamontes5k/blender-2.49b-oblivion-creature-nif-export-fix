@@ -2154,6 +2154,21 @@ class NifImport(NifImportExport):
         # nif vertex i maps to blender vertex v_map[i]
         v_map = [0 for i in xrange(len(verts))] # pre-allocate memory, for faster performance
         
+        # When merging by position, only collapse vertices that share a normal.
+        # Coincident vertices with different normals encode a hard edge authored
+        # into the NIF (split-per-face normals, "glowing nostrils", etc.);
+        # merging those and recalculating smooth normals destroys that shading.
+        position_normals = {}
+        if norms and self.IMPORT_MERGE_VERTICES_BY_POSITION:
+            for v, n in izip(verts, norms):
+                pkey = (int(v.x*self.VERTEX_RESOLUTION),
+                        int(v.y*self.VERTEX_RESOLUTION),
+                        int(v.z*self.VERTEX_RESOLUTION))
+                nkey = (int(n.x*self.NORMAL_RESOLUTION),
+                        int(n.y*self.NORMAL_RESOLUTION),
+                        int(n.z*self.NORMAL_RESOLUTION))
+                position_normals.setdefault(pkey, set()).add(nkey)
+
         # Following code avoids introducing unwanted cracks in UV seams:
         # Construct vertex map to get unique vertex / normal pair list.
         # We use a Python dictionary to remove doubles and to keep track of indices.
@@ -2161,21 +2176,27 @@ class NifImport(NifImportExport):
         n_map = {}
         b_v_index = len(b_meshData.verts)
         for i, v in enumerate(verts):
-            # The key k identifies unique vertex /normal pairs.
+            # The key k identifies unique vertex / normal pairs.
             # We use a tuple of ints for key, this works MUCH faster than a
             # tuple of floats.
-            if norms and not self.IMPORT_MERGE_VERTICES_BY_POSITION:
+            pkey = (int(v.x*self.VERTEX_RESOLUTION),
+                    int(v.y*self.VERTEX_RESOLUTION),
+                    int(v.z*self.VERTEX_RESOLUTION))
+            if norms:
                 n = norms[i]
-                k = (int(v.x*self.VERTEX_RESOLUTION),
-                     int(v.y*self.VERTEX_RESOLUTION),
-                     int(v.z*self.VERTEX_RESOLUTION),
-                     int(n.x*self.NORMAL_RESOLUTION),
-                     int(n.y*self.NORMAL_RESOLUTION),
-                     int(n.z*self.NORMAL_RESOLUTION))
+                nkey = (int(n.x*self.NORMAL_RESOLUTION),
+                        int(n.y*self.NORMAL_RESOLUTION),
+                        int(n.z*self.NORMAL_RESOLUTION))
+                # In position-merge mode, fall back to the normal-aware key for
+                # positions that actually carry more than one normal (hard
+                # edges). UV seams with identical normals still merge.
+                if (not self.IMPORT_MERGE_VERTICES_BY_POSITION
+                    or len(position_normals.get(pkey, ())) > 1):
+                    k = pkey + nkey
+                else:
+                    k = pkey
             else:
-                k = (int(v.x*self.VERTEX_RESOLUTION),
-                     int(v.y*self.VERTEX_RESOLUTION),
-                     int(v.z*self.VERTEX_RESOLUTION))
+                k = pkey
             # check if vertex was already added, and if so, what index
             try:
                 # this is the bottle neck...
@@ -2525,9 +2546,10 @@ class NifImport(NifImportExport):
                 b_meshData.verts[b_v_index].co[1] = base.y
                 b_meshData.verts[b_v_index].co[2] = base.z
      
-        # recalculate normals if we did not import them
-        # or if we merged vertices by position (discarding original normals)
-        if (not norms) or self.IMPORT_MERGE_VERTICES_BY_POSITION:
+        # Recalculate normals only when the NIF had none. Imported normals are
+        # preserved even in position-merge mode: the dedup key above keeps hard
+        # edges separate, so there is no conflicting normal to smooth over.
+        if not norms:
             b_meshData.calcNormals()
         # import priority if existing
         if niBlock.name in self.bone_priorities:

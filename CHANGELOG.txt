@@ -17,11 +17,33 @@ Fixed
   Added IMPORT_MERGE_VERTICES_BY_POSITION option to use position-only dedup
   and recalculate smooth normals from faces.
 
+Fixed
+-----
+- Oblivion/FO3 skin partitions no longer exceed the engine's hardware limit:
+  BoneMatrix3 occupies only VS c31..c84 (54 registers = 18 3x4 matrices).
+  Default, GUI max and game config are 18; out-of-range config values are
+  clamped with a warning. (nif_common.py, export_nif.py)
+- Default transform controller/interpolator is now added to bones without an
+  IPO on ALL Oblivion/FO3 exports, including animation exports and skeletons
+  (previously gated on EXPORT_ANIMATION == 0). Duplicate controllers on
+  skeleton bones are avoided. (export_nif.py)
+- Collision layer from the object's OblivionLayer property now also selects
+  the bhkBlendCollisionObject (creature, flags=9) vs bhkCollisionObject path,
+  not just the rigid body's layer. (export_nif.py)
+- _pre_reduce_vertex_weights() now folds dropped weight into the strongest
+  remaining influence, preserves weight totals, and no longer claims to
+  remove bones it does not remove (indices must stay valid for bind pose and
+  partitions). (pyffi/formats/nif/__init__.py)
+- Pad & Sort Bones is auto-disabled when Max Bones != Max Bones Per Vertex,
+  preventing an exception in update_skin_partition(). (export_nif.py)
+- Import "Merge Vertices By Position" now keeps coincident vertices separate
+  when their normals differ, preserving authored hard edges / split normals;
+  imported normals are no longer discarded by calcNormals(). (import_nif.py)
+
 Changed
 -------
-- EXPORT_BONESPERPARTITION default raised 18 -> 32 (nif_common.py)
-- GUI slider max updated 18 -> 32
-- Oblivion/FO3 game defaults updated to match
+- EXPORT_BONESPERPARTITION default 18, GUI slider max 18, Oblivion/FO3 defaults 18
+- Vertex-weight pre-reduction uses min(4, EXPORT_BONESPERVERTEX)
 
 Files
 -----

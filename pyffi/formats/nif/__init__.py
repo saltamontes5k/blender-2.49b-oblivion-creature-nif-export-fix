@@ -6835,8 +6835,13 @@ class NifFormat(FileFormat):
         def _pre_reduce_vertex_weights(self, max_per_vertex):
             """Pre-reduce vertex weights so each vertex has at most
             max_per_vertex bone influences. The NiSkinData is updated
-            to reflect the reduced weights. Bones that lose all their
-            vertices are removed from the skin instance."""
+            to reflect the reduced weights. Weight discarded from a vertex
+            is folded into that vertex's strongest remaining influence so
+            the total stays 1. Bones that end up with no vertices keep their
+            NiSkinData entry and their slot in the skin instance: dropping
+            them here would invalidate the bone indices used by the skin
+            partition and by update_bind_position()."""
+            max_per_vertex = max(1, int(max_per_vertex))
             if not self.skin_instance:
                 return
             skininst = self.skin_instance
@@ -6844,20 +6849,23 @@ class NifFormat(FileFormat):
             if not skindata:
                 return
             weights = self.get_vertex_weights()
-            num_verts = len(weights)
             # determine which vertices need reduction
             needs_reduction = any(len(w) > max_per_vertex for w in weights)
             if not needs_reduction:
                 return
-            # first pass: reduce and renormalize
+            # first pass: reduce, folding dropped weight into the strongest
+            # remaining influence, then renormalize
             for vert_index, vert_weights in enumerate(weights):
                 if len(vert_weights) > max_per_vertex:
                     vert_weights.sort(key=lambda x: -x[1])
-                    vert_weights = vert_weights[:max_per_vertex]
-                    total = sum(w for b, w in vert_weights)
+                    kept = vert_weights[:max_per_vertex]
+                    dropped = sum(w for b, w in vert_weights[max_per_vertex:])
+                    if kept:
+                        kept[0][1] += dropped
+                    total = sum(w for b, w in kept)
                     if total > 1e-10:
-                        vert_weights = [(b, w/total) for b, w in vert_weights]
-                    weights[vert_index] = vert_weights
+                        kept = [(b, w/total) for b, w in kept]
+                    weights[vert_index] = kept
             # rebuild per-bone weight dictionary
             new_bone_weights = [{} for bonenum in xrange(skindata.num_bones)]
             for vert_index, vert_weights in enumerate(weights):
