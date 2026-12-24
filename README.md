@@ -43,6 +43,15 @@ Oblivion / Fallout 3 animation, skinning and import patch for Blender 2.49b NIF 
 - Accumulation root ("Anim Target Name") defaults to `Bip01` or the armature's root bone.
 - KF header: 20.0.0.5 (latest) by default; toggle "Old KF Header (20.0.0.4)" writes the
   20.0.0.4 header (user version 10) used by vanilla Oblivion KFs.
+- **Batch export to separate `.kf` files**: tick "All Actions -> Sequences" while exporting
+  "Export Animation Only (.kf)" and every action of the armature is written next to the
+  export path as its own `.kf`. Action names that follow AnimGroup naming map to the
+  canonical sequence name and classic lower-case file name: `Idle` -> `idle.kf`,
+  `AttackLeft_HandToHand` -> `handtohandattackleft.kf`, `Idle_HandToHand` ->
+  `handtohandidle.kf`, `Forward` -> `forward.kf`, `Equip` -> `equip.kf`, ... Unknown
+  action names are used as sequence name and sanitized as the file name. Per-action text
+  keys are read from `Anim:<ActionName>` text buffers (the active action also reads the
+  plain "Anim" buffer).
 
 **Export Geometry + Animation (.nif)** for Oblivion/FO3 now writes an embedded
 `NiControllerManager` graph (for controlled skeletons such as Orcus/Growlf skeletons and
@@ -70,7 +79,16 @@ animated objects):
   (vanilla goblin/xivilai skeletons used to import as loose Empties).
 - Oblivion/FO3 KFs import at 30 fps (the key-time heuristic used to pick 35 fps for vanilla
   BSpline KFs and changed the scene frame rate).
-- Quaternion keys are hemisphere-aligned when inserted into pose curves.
+- Quaternion keys are hemisphere-aligned when inserted into pose curves, and KF curve
+  extend modes follow the sequence cycle type (loop -> cyclic, clamp -> constant).
+- **Direct `.kf` import onto an existing armature**: select one armature object (the
+  armature to animate), then Import the `.kf` file itself (instead of importing a NIF with
+  "Keyframe File"). NIF bind transforms are reconstructed from the Blender rest pose and
+  the `BoneExMat` buffer saved by the skeleton import (without it the Blender rest pose is
+  assumed to be the NIF bind pose); controller priorities become "priority:N" NULL
+  constraints on the pose bones, and the imported action matches a merged NIF+KF import.
+  Bones without a matching controlled block (e.g. attachment/helper bones like `Weapon`)
+  stay at rest.
 - "Merge Vertices By Position" keeps coincident vertices with different normals separate
   (preserves authored hard edges / split normals) and no longer discards imported normals.
 
@@ -88,6 +106,11 @@ pyffi/formats/nif/__init__.py      -> Blender2.49\Bin\Blender\pyffi\formats\nif\
 Back up your Blender 2.49b `Bin\Blender` folder, then copy the four files above over the
 existing ones in your Blender 2.49b install (e.g. `D:\Blender\Bin\Blender\`). Delete any
 stale `.pyc` next to the replaced scripts if Blender does not pick up the changes.
+
+A headless regression harness for these scripts lives in the sibling folder
+`blender249-nif-harness` (Blender 2.49b background test cases + PyFFI 2.2.3 verification):
+run `python run_harness.py` for the fast synthetic cases, `--full` to include real creature
+round trips.
 
 Six-part history kept from earlier revisions:
 

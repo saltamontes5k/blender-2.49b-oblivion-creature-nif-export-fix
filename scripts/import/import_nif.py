@@ -149,6 +149,10 @@ class NifImport(NifImportExport):
         # import_armature
         self.bone_priorities = {}
 
+        # curve extend mode override per NIF node name, set when a .kf file
+        # (or direct .kf import) supplies a NiControllerSequence cycle type
+        self.bone_extend_override = {}
+
         # dictionary mapping bhkRigidBody objects to list of objects imported
         # in Blender; after we've imported the tree, we use this dictionary
         # to set the physics constraints (ragdoll etc)
@@ -302,6 +306,12 @@ class NifImport(NifImportExport):
     def import_root(self, root_block):
         """Main import function."""
         # preprocessing:
+
+        # direct Oblivion/FO3 .kf import: apply the sequence onto the
+        # selected armature (NiControllerSequence is a NiSequence subclass)
+        if isinstance(root_block, NifFormat.NiControllerSequence):
+            self.import_direct_kf(root_block)
+            return None
 
         # check that this is not a kf file
         if isinstance(root_block,
@@ -849,277 +859,165 @@ class NifImport(NifImportExport):
         # The armature has been created in editmode,
         # now we are ready to set the bone keyframes.
         if self.IMPORT_ANIMATION:
-            # create an action
-            action = Blender.Armature.NLA.NewAction()
-            action.setActive(b_armature)
-            # go through all armature pose bones
-            # see http://www.elysiun.com/forum/viewtopic.php?t=58693
-            self.msg_progress('Importing Animations')
-            last_quats = {}
-            for bone_name, b_posebone in b_armature.getPose().bones.items():
-                # denote progress
-                self.msg_progress('Animation: %s' % bone_name)
-                self.logger.debug(
-                    'Importing animation for bone %s' % bone_name)
-                niBone = self.blocks[bone_name]
+            self.import_armature_animation(b_armature)
 
-                # get bind matrix (NIF format stores full transformations in keyframes,
-                # but Blender wants relative transformations, hence we need to know
-                # the bind position for conversion). Since
-                # [ SRchannel 0 ]    [ SRbind 0 ]   [ SRchannel * SRbind         0 ]   [ SRtotal 0 ]
-                # [ Tchannel  1 ] *  [ Tbind  1 ] = [ Tchannel  * SRbind + Tbind 1 ] = [ Ttotal  1 ]
-                # with
-                # 'total' the transformations as stored in the NIF keyframes,
-                # 'bind' the Blender bind pose, and
-                # 'channel' the Blender IPO channel,
-                # it follows that
-                # Schannel = Stotal / Sbind
-                # Rchannel = Rtotal * inverse(Rbind)
-                # Tchannel = (Ttotal - Tbind) * inverse(Rbind) / Sbind
-                bone_bm = self.import_matrix(niBone) # base pose
-                niBone_bind_scale, niBone_bind_rot, niBone_bind_trans = self.decompose_srt(bone_bm)
-                niBone_bind_rot_inv = Matrix(niBone_bind_rot)
-                niBone_bind_rot_inv.invert()
-                niBone_bind_quat_inv = niBone_bind_rot_inv.toQuat()
-                # we also need the conversion of the original matrix to the
-                # new bone matrix, say X,
-                # B' = X * B
-                # (with B' the Blender matrix and B the NIF matrix) because we
-                # need that
-                # C' * B' = X * C * B
-                # and therefore
-                # C' = X * C * B * inverse(B') = X * C * inverse(X),
-                # where X = B' * inverse(B)
-                #
-                # In detail:
-                # [ SRX 0 ]   [ SRC 0 ]            [ SRX 0 ]
-                # [ TX  1 ] * [ TC  1 ] * inverse( [ TX  1 ] ) =
-                # [ SRX * SRC       0 ]   [ inverse(SRX)         0 ]
-                # [ TX * SRC + TC   1 ] * [ -TX * inverse(SRX)   1 ] =
-                # [ SRX * SRC * inverse(SRX)              0 ]
-                # [ (TX * SRC + TC - TX) * inverse(SRX)   1 ]
-                # Hence
-                # SC' = SX * SC / SX = SC
-                # RC' = RX * RC * inverse(RX)
-                # TC' = (TX * SC * RC + TC - TX) * inverse(RX) / SX
-                extra_matrix_scale, extra_matrix_rot, extra_matrix_trans = self.decompose_srt(self.bones_extra_matrix[niBone])
-                extra_matrix_quat = extra_matrix_rot.toQuat()
-                extra_matrix_rot_inv = Matrix(extra_matrix_rot)
-                extra_matrix_rot_inv.invert()
-                extra_matrix_quat_inv = extra_matrix_rot_inv.toQuat()
-                # now import everything
-                # ##############################
+        # constraints (priority)
+        # must be done outside edit mode hence after calling
+        for bone_name, b_posebone in b_armature.getPose().bones.items():
+            # find bone nif block
+            niBone = self.blocks[bone_name]
+            # store bone priority, if applicable
+            if niBone.name in self.bone_priorities:
+                constr = b_posebone.constraints.append(
+                    Blender.Constraint.Type.NULL)
+                constr.name = "priority:%i" % self.bone_priorities[niBone.name]
 
-                # get controller, interpolator, and data
-                # note: the NiKeyframeController check also includes
-                #       NiTransformController (see hierarchy!)
-                kfc = self.find_controller(niBone,
-                                           NifFormat.NiKeyframeController)
-                # old style: data directly on controller
-                kfd = kfc.data if kfc else None
-                # new style: data via interpolator
-                kfi = kfc.interpolator if kfc else None
-                # next is a quick hack to make the new transform
-                # interpolator work as if it is an old style keyframe data
-                # block parented directly on the controller
-                if isinstance(kfi, NifFormat.NiTransformInterpolator):
-                    kfd = kfi.data
-                    # for now, in this case, ignore interpolator
-                    kfi = None
+        return b_armature
 
-                # B-spline curve import
-                if isinstance(kfi, NifFormat.NiBSplineInterpolator):
-                    times = list(kfi.get_times())
-                    translations = list(kfi.get_translations())
-                    scales = list(kfi.get_scales())
-                    rotations = list(kfi.get_rotations())
+    def get_kf_curve_extend(self, niBone, kfc):
+        """Extend mode for imported keyframe curves: taken from the KF
+        sequence cycle type when a keyframe file was merged, else from the
+        controller flags."""
+        override = getattr(self, 'bone_extend_override', {}).get(niBone.name)
+        if override is not None:
+            return override
+        return self.get_extend_from_flags(kfc.flags)
 
-                    # if we have translation keys, we make a dictionary of
-                    # rot_keys and scale_keys, this makes the script work MUCH
-                    # faster in most cases
-                    if translations:
-                        scale_keys_dict = {}
-                        rot_keys_dict = {}
+    def get_kf_cycle_extend(self, cycle_type):
+        """Blender curve extend mode for a KF sequence cycle type:
+        CYCLE_LOOP -> cyclic, CYCLE_CLAMP -> constant."""
+        if cycle_type == NifFormat.CycleType.CYCLE_CLAMP:
+            return Blender.IpoCurve.ExtendTypes.CONST
+        return Blender.IpoCurve.ExtendTypes.CYCLIC
 
-                    # scales: ignore for now, implement later
-                    #         should come here
-                    scales = None
+    def import_armature_animation(self, b_armature):
+        """Import all keyframes stored on the armature's bone blocks into a
+        new action (normal NIF+KF import or direct .kf import)."""
+        # create an action
+        action = Blender.Armature.NLA.NewAction()
+        action.setActive(b_armature)
+        # go through all armature pose bones
+        # see http://www.elysiun.com/forum/viewtopic.php?t=58693
+        self.msg_progress('Importing Animations')
+        last_quats = {}
+        for bone_name, b_posebone in b_armature.getPose().bones.items():
+            # denote progress
+            self.msg_progress('Animation: %s' % bone_name)
+            self.logger.debug(
+                'Importing animation for bone %s' % bone_name)
+            niBone = self.blocks[bone_name]
 
-                    # rotations
-                    if rotations:
-                        self.logger.debug(
-                            'Rotation keys...(bspline quaternions)')
-                        for time, quat in izip(times, rotations):
-                            frame = 1 + int(time * self.fps + 0.5)
-                            quat = Blender.Mathutils.Quaternion(
-                                [quat[0], quat[1], quat[2],  quat[3]])
-                            # beware, CrossQuats takes arguments in a
-                            # counter-intuitive order:
-                            # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
-                            quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
-                            rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
-                            rot = self.align_quat(last_quats.get(bone_name), rot)
-                            last_quats[bone_name] = rot
-                            b_posebone.quat = rot
-                            b_posebone.insertKey(b_armature, frame,
-                                                 [Blender.Object.Pose.ROT])
-                            # fill optimizer dictionary
-                            if translations:
-                                rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot)
+            # get bind matrix (NIF format stores full transformations in keyframes,
+            # but Blender wants relative transformations, hence we need to know
+            # the bind position for conversion). Since
+            # [ SRchannel 0 ]    [ SRbind 0 ]   [ SRchannel * SRbind         0 ]   [ SRtotal 0 ]
+            # [ Tchannel  1 ] *  [ Tbind  1 ] = [ Tchannel  * SRbind + Tbind 1 ] = [ Ttotal  1 ]
+            # with
+            # 'total' the transformations as stored in the NIF keyframes,
+            # 'bind' the Blender bind pose, and
+            # 'channel' the Blender IPO channel,
+            # it follows that
+            # Schannel = Stotal / Sbind
+            # Rchannel = Rtotal * inverse(Rbind)
+            # Tchannel = (Ttotal - Tbind) * inverse(Rbind) / Sbind
+            bone_bm = self.import_matrix(niBone) # base pose
+            niBone_bind_scale, niBone_bind_rot, niBone_bind_trans = self.decompose_srt(bone_bm)
+            niBone_bind_rot_inv = Matrix(niBone_bind_rot)
+            niBone_bind_rot_inv.invert()
+            niBone_bind_quat_inv = niBone_bind_rot_inv.toQuat()
+            # we also need the conversion of the original matrix to the
+            # new bone matrix, say X,
+            # B' = X * B
+            # (with B' the Blender matrix and B the NIF matrix) because we
+            # need that
+            # C' * B' = X * C * B
+            # and therefore
+            # C' = X * C * B * inverse(B') = X * C * inverse(X),
+            # where X = B' * inverse(B)
+            #
+            # In detail:
+            # [ SRX 0 ]   [ SRC 0 ]            [ SRX 0 ]
+            # [ TX  1 ] * [ TC  1 ] * inverse( [ TX  1 ] ) =
+            # [ SRX * SRC       0 ]   [ inverse(SRX)         0 ]
+            # [ TX * SRC + TC   1 ] * [ -TX * inverse(SRX)   1 ] =
+            # [ SRX * SRC * inverse(SRX)              0 ]
+            # [ (TX * SRC + TC - TX) * inverse(SRX)   1 ]
+            # Hence
+            # SC' = SX * SC / SX = SC
+            # RC' = RX * RC * inverse(RX)
+            # TC' = (TX * SC * RC + TC - TX) * inverse(RX) / SX
+            extra_matrix_scale, extra_matrix_rot, extra_matrix_trans = self.decompose_srt(self.bones_extra_matrix[niBone])
+            extra_matrix_quat = extra_matrix_rot.toQuat()
+            extra_matrix_rot_inv = Matrix(extra_matrix_rot)
+            extra_matrix_rot_inv.invert()
+            extra_matrix_quat_inv = extra_matrix_rot_inv.toQuat()
+            # now import everything
+            # ##############################
 
-                    # translations
-                    if translations:
-                        self.logger.debug('Translation keys...(bspline)')
-                        for time, translation in izip(times, translations):
-                            # time 0.0 is frame 1
-                            frame = 1 + int(time * self.fps + 0.5)
-                            trans = Blender.Mathutils.Vector(*translation)
-                            locVal = (trans - niBone_bind_trans) * niBone_bind_rot_inv * (1.0/niBone_bind_scale)# Tchannel = (Ttotal - Tbind) * inverse(Rbind) / Sbind
-                            # the rotation matrix is needed at this frame (that's
-                            # why the other keys are inserted first)
-                            if rot_keys_dict:
-                                try:
-                                    rot = rot_keys_dict[frame].toMatrix()
-                                except KeyError:
-                                    # fall back on slow method
-                                    ipo = action.getChannelIpo(bone_name)
-                                    quat = Blender.Mathutils.Quaternion()
-                                    quat.x = ipo.getCurve('QuatX').evaluate(frame)
-                                    quat.y = ipo.getCurve('QuatY').evaluate(frame)
-                                    quat.z = ipo.getCurve('QuatZ').evaluate(frame)
-                                    quat.w = ipo.getCurve('QuatW').evaluate(frame)
-                                    rot = quat.toMatrix()
-                            else:
-                                rot = Blender.Mathutils.Matrix([1.0,0.0,0.0],
-                                                               [0.0,1.0,0.0],
-                                                               [0.0,0.0,1.0])
-                            # we also need the scale at this frame
-                            if scale_keys_dict:
-                                try:
-                                    sizeVal = scale_keys_dict[frame]
-                                except KeyError:
-                                    ipo = action.getChannelIpo(bone_name)
-                                    if ipo.getCurve('SizeX'):
-                                        sizeVal = ipo.getCurve('SizeX').evaluate(frame) # assume uniform scale
-                                    else:
-                                        sizeVal = 1.0
-                            else:
-                                sizeVal = 1.0
-                            size = Blender.Mathutils.Matrix([sizeVal, 0.0, 0.0],
-                                                            [0.0, sizeVal, 0.0],
-                                                            [0.0, 0.0, sizeVal])
-                            # now we can do the final calculation
-                            loc = (extra_matrix_trans * size * rot + locVal - extra_matrix_trans) * extra_matrix_rot_inv * (1.0/extra_matrix_scale) # C' = X * C * inverse(X)
-                            b_posebone.loc = loc
-                            b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.LOC])
+            # get controller, interpolator, and data
+            # note: the NiKeyframeController check also includes
+            #       NiTransformController (see hierarchy!)
+            kfc = self.find_controller(niBone,
+                                       NifFormat.NiKeyframeController)
+            # old style: data directly on controller
+            kfd = kfc.data if kfc else None
+            # new style: data via interpolator
+            kfi = kfc.interpolator if kfc else None
+            # next is a quick hack to make the new transform
+            # interpolator work as if it is an old style keyframe data
+            # block parented directly on the controller
+            if isinstance(kfi, NifFormat.NiTransformInterpolator):
+                kfd = kfi.data
+                # for now, in this case, ignore interpolator
+                kfi = None
 
-                    # delete temporary dictionaries
-                    if translations:
-                        del scale_keys_dict
-                        del rot_keys_dict
+            # B-spline curve import
+            if isinstance(kfi, NifFormat.NiBSplineInterpolator):
+                times = list(kfi.get_times())
+                translations = list(kfi.get_translations())
+                scales = list(kfi.get_scales())
+                rotations = list(kfi.get_rotations())
 
-                # NiKeyframeData and NiTransformData import
-                elif isinstance(kfd, NifFormat.NiKeyframeData):
+                # if we have translation keys, we make a dictionary of
+                # rot_keys and scale_keys, this makes the script work MUCH
+                # faster in most cases
+                if translations:
+                    scale_keys_dict = {}
+                    rot_keys_dict = {}
 
-                    translations = kfd.translations
-                    scales = kfd.scales
-                    # if we have translation keys, we make a dictionary of
-                    # rot_keys and scale_keys, this makes the script work MUCH
-                    # faster in most cases
-                    if translations:
-                        scale_keys_dict = {}
-                        rot_keys_dict = {}
-                    # add the keys
+                # scales: ignore for now, implement later
+                #         should come here
+                scales = None
 
-                    # Scaling
-                    if scales.keys:
-                        self.logger.debug('Scale keys...')
-                    for scaleKey in scales.keys:
-                        # time 0.0 is frame 1
-                        frame = 1 + int(scaleKey.time * self.fps + 0.5)
-                        sizeVal = scaleKey.value
-                        size = sizeVal / niBone_bind_scale # Schannel = Stotal / Sbind
-                        b_posebone.size = Blender.Mathutils.Vector(size, size, size)
-                        b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.SIZE]) # this is very slow... :(
+                # rotations
+                if rotations:
+                    self.logger.debug(
+                        'Rotation keys...(bspline quaternions)')
+                    for time, quat in izip(times, rotations):
+                        frame = 1 + int(time * self.fps + 0.5)
+                        quat = Blender.Mathutils.Quaternion(
+                            [quat[0], quat[1], quat[2],  quat[3]])
+                        # beware, CrossQuats takes arguments in a
+                        # counter-intuitive order:
+                        # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
+                        quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
+                        rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                        rot = self.align_quat(last_quats.get(bone_name), rot)
+                        last_quats[bone_name] = rot
+                        b_posebone.quat = rot
+                        b_posebone.insertKey(b_armature, frame,
+                                             [Blender.Object.Pose.ROT])
                         # fill optimizer dictionary
                         if translations:
-                            scale_keys_dict[frame] = size
+                            rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot)
 
-                    # detect the type of rotation keys
-                    rotation_type = kfd.rotation_type
-
-                    # Euler Rotations
-                    if rotation_type == 4:
-                        # uses xyz rotation
-                        if kfd.xyz_rotations[0].keys:
-                            self.logger.debug('Rotation keys...(euler)')
-                        for xkey, ykey, zkey in izip(kfd.xyz_rotations[0].keys,
-                                                     kfd.xyz_rotations[1].keys,
-                                                     kfd.xyz_rotations[2].keys):
-                            # time 0.0 is frame 1
-                            # XXX it is assumed that all the keys have the
-                            # XXX same times!!!
-                            if (abs(xkey.time - ykey.time) > self.EPSILON
-                                or abs(xkey.time - zkey.time) > self.EPSILON):
-                                self.logger.warn(
-                                    "xyz key times do not correspond, "
-                                    "animation may not be correctly imported")
-                            frame = 1 + int(xkey.time * self.fps + 0.5)
-                            euler = Blender.Mathutils.Euler(
-                                [xkey.value*180.0/math.pi,
-                                 ykey.value*180.0/math.pi,
-                                 zkey.value*180.0/math.pi])
-                            quat = euler.toQuat()
-
-                            # beware, CrossQuats takes arguments in a counter-intuitive order:
-                            # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
-
-                            quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
-                            rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
-                            rot = self.align_quat(last_quats.get(bone_name), rot)
-                            last_quats[bone_name] = rot
-                            b_posebone.quat = rot
-                            b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.ROT]) # this is very slow... :(
-                            # fill optimizer dictionary
-                            if translations:
-                                rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot) 
-
-                    # Quaternion Rotations
-                    else:
-                        # TODO take rotation type into account for interpolation
-                        if kfd.quaternion_keys:
-                            self.logger.debug('Rotation keys...(quaternions)')
-                        quaternion_keys = kfd.quaternion_keys
-                        for key in quaternion_keys:
-                            frame = 1 + int(key.time * self.fps + 0.5)
-                            keyVal = key.value
-                            quat = Blender.Mathutils.Quaternion([keyVal.w, keyVal.x, keyVal.y,  keyVal.z])
-                            # beware, CrossQuats takes arguments in a
-                            # counter-intuitive order:
-                            # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
-                            quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
-                            rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
-                            rot = self.align_quat(last_quats.get(bone_name), rot)
-                            last_quats[bone_name] = rot
-                            b_posebone.quat = rot
-                            b_posebone.insertKey(b_armature, frame,
-                                                 [Blender.Object.Pose.ROT])
-                            # fill optimizer dictionary
-                            if translations:
-                                rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot)
-#                    else:
-#                        print("""Rotation keys...(unknown)
-#WARNING: rotation animation data of type %i found, but this type is not yet
-#         supported; data has been skipped""" % rotation_type)                        
-        
-                    # Translations
-                    if translations.keys:
-                        self.logger.debug('Translation keys...')
-                    for key in translations.keys:
+                # translations
+                if translations:
+                    self.logger.debug('Translation keys...(bspline)')
+                    for time, translation in izip(times, translations):
                         # time 0.0 is frame 1
-                        frame = 1 + int(key.time * self.fps + 0.5)
-                        keyVal = key.value
-                        trans = Blender.Mathutils.Vector(keyVal.x, keyVal.y, keyVal.z)
+                        frame = 1 + int(time * self.fps + 0.5)
+                        trans = Blender.Mathutils.Vector(*translation)
                         locVal = (trans - niBone_bind_trans) * niBone_bind_rot_inv * (1.0/niBone_bind_scale)# Tchannel = (Ttotal - Tbind) * inverse(Rbind) / Sbind
                         # the rotation matrix is needed at this frame (that's
                         # why the other keys are inserted first)
@@ -1158,32 +1056,165 @@ class NifImport(NifImportExport):
                         loc = (extra_matrix_trans * size * rot + locVal - extra_matrix_trans) * extra_matrix_rot_inv * (1.0/extra_matrix_scale) # C' = X * C * inverse(X)
                         b_posebone.loc = loc
                         b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.LOC])
+
+                # delete temporary dictionaries
+                if translations:
+                    del scale_keys_dict
+                    del rot_keys_dict
+
+            # NiKeyframeData and NiTransformData import
+            elif isinstance(kfd, NifFormat.NiKeyframeData):
+
+                translations = kfd.translations
+                scales = kfd.scales
+                # if we have translation keys, we make a dictionary of
+                # rot_keys and scale_keys, this makes the script work MUCH
+                # faster in most cases
+                if translations:
+                    scale_keys_dict = {}
+                    rot_keys_dict = {}
+                # add the keys
+
+                # Scaling
+                if scales.keys:
+                    self.logger.debug('Scale keys...')
+                for scaleKey in scales.keys:
+                    # time 0.0 is frame 1
+                    frame = 1 + int(scaleKey.time * self.fps + 0.5)
+                    sizeVal = scaleKey.value
+                    size = sizeVal / niBone_bind_scale # Schannel = Stotal / Sbind
+                    b_posebone.size = Blender.Mathutils.Vector(size, size, size)
+                    b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.SIZE]) # this is very slow... :(
+                    # fill optimizer dictionary
                     if translations:
-                        del scale_keys_dict
-                        del rot_keys_dict
-                # set extend mode for all ipo curves
-                if kfc:
-                    try:
-                        ipo = action.getChannelIpo(bone_name)
-                    except ValueError:
-                        # no channel for bone_name
-                        pass
+                        scale_keys_dict[frame] = size
+
+                # detect the type of rotation keys
+                rotation_type = kfd.rotation_type
+
+                # Euler Rotations
+                if rotation_type == 4:
+                    # uses xyz rotation
+                    if kfd.xyz_rotations[0].keys:
+                        self.logger.debug('Rotation keys...(euler)')
+                    for xkey, ykey, zkey in izip(kfd.xyz_rotations[0].keys,
+                                                 kfd.xyz_rotations[1].keys,
+                                                 kfd.xyz_rotations[2].keys):
+                        # time 0.0 is frame 1
+                        # XXX it is assumed that all the keys have the
+                        # XXX same times!!!
+                        if (abs(xkey.time - ykey.time) > self.EPSILON
+                            or abs(xkey.time - zkey.time) > self.EPSILON):
+                            self.logger.warn(
+                                "xyz key times do not correspond, "
+                                "animation may not be correctly imported")
+                        frame = 1 + int(xkey.time * self.fps + 0.5)
+                        euler = Blender.Mathutils.Euler(
+                            [xkey.value*180.0/math.pi,
+                             ykey.value*180.0/math.pi,
+                             zkey.value*180.0/math.pi])
+                        quat = euler.toQuat()
+
+                        # beware, CrossQuats takes arguments in a counter-intuitive order:
+                        # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
+
+                        quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
+                        rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                        rot = self.align_quat(last_quats.get(bone_name), rot)
+                        last_quats[bone_name] = rot
+                        b_posebone.quat = rot
+                        b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.ROT]) # this is very slow... :(
+                        # fill optimizer dictionary
+                        if translations:
+                            rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot) 
+
+                # Quaternion Rotations
+                else:
+                    # TODO take rotation type into account for interpolation
+                    if kfd.quaternion_keys:
+                        self.logger.debug('Rotation keys...(quaternions)')
+                    quaternion_keys = kfd.quaternion_keys
+                    for key in quaternion_keys:
+                        frame = 1 + int(key.time * self.fps + 0.5)
+                        keyVal = key.value
+                        quat = Blender.Mathutils.Quaternion([keyVal.w, keyVal.x, keyVal.y,  keyVal.z])
+                        # beware, CrossQuats takes arguments in a
+                        # counter-intuitive order:
+                        # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
+                        quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
+                        rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                        rot = self.align_quat(last_quats.get(bone_name), rot)
+                        last_quats[bone_name] = rot
+                        b_posebone.quat = rot
+                        b_posebone.insertKey(b_armature, frame,
+                                             [Blender.Object.Pose.ROT])
+                        # fill optimizer dictionary
+                        if translations:
+                            rot_keys_dict[frame] = Blender.Mathutils.Quaternion(rot)
+#                    else:
+#                        print("""Rotation keys...(unknown)
+#WARNING: rotation animation data of type %i found, but this type is not yet
+#         supported; data has been skipped""" % rotation_type)                        
+    
+                # Translations
+                if translations.keys:
+                    self.logger.debug('Translation keys...')
+                for key in translations.keys:
+                    # time 0.0 is frame 1
+                    frame = 1 + int(key.time * self.fps + 0.5)
+                    keyVal = key.value
+                    trans = Blender.Mathutils.Vector(keyVal.x, keyVal.y, keyVal.z)
+                    locVal = (trans - niBone_bind_trans) * niBone_bind_rot_inv * (1.0/niBone_bind_scale)# Tchannel = (Ttotal - Tbind) * inverse(Rbind) / Sbind
+                    # the rotation matrix is needed at this frame (that's
+                    # why the other keys are inserted first)
+                    if rot_keys_dict:
+                        try:
+                            rot = rot_keys_dict[frame].toMatrix()
+                        except KeyError:
+                            # fall back on slow method
+                            ipo = action.getChannelIpo(bone_name)
+                            quat = Blender.Mathutils.Quaternion()
+                            quat.x = ipo.getCurve('QuatX').evaluate(frame)
+                            quat.y = ipo.getCurve('QuatY').evaluate(frame)
+                            quat.z = ipo.getCurve('QuatZ').evaluate(frame)
+                            quat.w = ipo.getCurve('QuatW').evaluate(frame)
+                            rot = quat.toMatrix()
                     else:
-                        for b_curve in ipo:
-                            b_curve.extend = self.get_extend_from_flags(kfc.flags)
-
-        # constraints (priority)
-        # must be done outside edit mode hence after calling
-        for bone_name, b_posebone in b_armature.getPose().bones.items():
-            # find bone nif block
-            niBone = self.blocks[bone_name]
-            # store bone priority, if applicable
-            if niBone.name in self.bone_priorities:
-                constr = b_posebone.constraints.append(
-                    Blender.Constraint.Type.NULL)
-                constr.name = "priority:%i" % self.bone_priorities[niBone.name]
-
-        return b_armature
+                        rot = Blender.Mathutils.Matrix([1.0,0.0,0.0],
+                                                       [0.0,1.0,0.0],
+                                                       [0.0,0.0,1.0])
+                    # we also need the scale at this frame
+                    if scale_keys_dict:
+                        try:
+                            sizeVal = scale_keys_dict[frame]
+                        except KeyError:
+                            ipo = action.getChannelIpo(bone_name)
+                            if ipo.getCurve('SizeX'):
+                                sizeVal = ipo.getCurve('SizeX').evaluate(frame) # assume uniform scale
+                            else:
+                                sizeVal = 1.0
+                    else:
+                        sizeVal = 1.0
+                    size = Blender.Mathutils.Matrix([sizeVal, 0.0, 0.0],
+                                                    [0.0, sizeVal, 0.0],
+                                                    [0.0, 0.0, sizeVal])
+                    # now we can do the final calculation
+                    loc = (extra_matrix_trans * size * rot + locVal - extra_matrix_trans) * extra_matrix_rot_inv * (1.0/extra_matrix_scale) # C' = X * C * inverse(X)
+                    b_posebone.loc = loc
+                    b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.LOC])
+                if translations:
+                    del scale_keys_dict
+                    del rot_keys_dict
+            # set extend mode for all ipo curves
+            if kfc:
+                try:
+                    ipo = action.getChannelIpo(bone_name)
+                except ValueError:
+                    # no channel for bone_name
+                    pass
+                else:
+                    for b_curve in ipo:
+                        b_curve.extend = self.get_kf_curve_extend(niBone, kfc)
 
     def import_bone(self, niBlock, b_armature, b_armatureData, niArmature):
         """Adds a bone to the armature in edit mode."""
@@ -3710,7 +3741,217 @@ class NifImport(NifImportExport):
     def get_uv_layer_name(self, uvset):
         return "UVTex.%03i" % uvset if uvset != 0 else "UVTex"
 
+    def ensure_transform_interpolator_data(self, interpolator):
+        """Build single-key NiTransformData for a NiTransformInterpolator
+        without data, from its default fields.  Blender needs key data to
+        create an action channel; scale is ignored (invalid in some
+        interpolators, see fallout 3 h2haim.kf)."""
+        if not isinstance(interpolator, NifFormat.NiTransformInterpolator) \
+            or interpolator.data is not None:
+            return
+        interpolator.data = NifFormat.NiTransformData()
+        kfd = interpolator.data
+        kfd.num_rotation_keys = 1
+        kfd.rotation_type = NifFormat.KeyType.LINEAR_KEY
+        kfd.quaternion_keys.update_size()
+        kfd.quaternion_keys[0].time = 0.0
+        kfd.quaternion_keys[0].value.x = interpolator.rotation.x
+        kfd.quaternion_keys[0].value.y = interpolator.rotation.y
+        kfd.quaternion_keys[0].value.z = interpolator.rotation.z
+        kfd.quaternion_keys[0].value.w = interpolator.rotation.w
+        if interpolator.translation.x < -1000000:
+            # invalid, happens in fallout 3, e.g. h2haim.kf
+            self.logger.warning("ignored invalid interpolator translation")
+        else:
+            kfd.translations.num_keys = 1
+            kfd.translations.keys.update_size()
+            kfd.translations.keys[0].time = 0.0
+            kfd.translations.keys[0].value.x = interpolator.translation.x
+            kfd.translations.keys[0].value.y = interpolator.translation.y
+            kfd.translations.keys[0].value.z = interpolator.translation.z
 
+    def get_stored_bone_extra_matrices(self):
+        """Return {blender_bone_name: Matrix} stored in the 'BoneExMat' text
+        buffer by an earlier NIF import (X with B' = X * B)."""
+        mats = {}
+        try:
+            txt = Blender.Text.Get("BoneExMat")
+        except NameError:
+            return mats
+        for ln in txt.asLines():
+            if not ln.strip():
+                continue
+            try:
+                bname, m = ln.split('/')
+                mat = Matrix(*[[float(x) for x in row.split(',')]
+                               for row in m.split(';')])
+            except Exception:
+                self.logger.warning(
+                    "Ignoring malformed line in BoneExMat buffer: %s" % ln)
+                continue
+            mats[bname] = mat
+        return mats
+
+    def import_direct_kf(self, kf_root):
+        """Import a standalone Oblivion/FO3 keyframe file (.kf whose root is a
+        NiControllerSequence) onto the selected armature object."""
+        if not self.IMPORT_ANIMATION:
+            raise NifImportError(
+                "Direct .kf import requires 'Import Animation' to be enabled.")
+        arms = [ob for ob in self.selected_objects
+                if ob.getType() == 'Armature']
+        if not arms:
+            arms = [ob for ob in self.scene.objects
+                    if ob.getType() == 'Armature']
+        if len(arms) != 1:
+            raise NifImportError(
+                "Direct .kf import needs exactly one armature in the scene:"
+                " select the armature to animate (found %i armatures)."
+                % len(arms))
+        b_armature = arms[0]
+        self.logger.info(
+            "Importing .kf '%s' onto armature '%s'"
+            % (kf_root.name, b_armature.name))
+
+        # scene rate and playback range
+        self.fps = self.get_frames_per_second([kf_root])
+        self.scene.getRenderingContext().fps = self.fps
+        # scale keyframe data like the NIF path does (the KF root is not part
+        # of the NIF tree scaled by import_root)
+        if abs(self.IMPORT_SCALE_CORRECTION - 1.0) > self.EPSILON:
+            data = NifFormat.Data()
+            data.roots = [kf_root]
+            toaster = pyffi.spells.nif.NifToaster()
+            toaster.scale = self.IMPORT_SCALE_CORRECTION
+            pyffi.spells.nif.fix.SpellScale(
+                data=data, toaster=toaster).recurse()
+        self.import_text_keys(kf_root)
+
+        arm_data = b_armature.getData()
+        bones = arm_data.bones
+        bone_names = bones.keys()
+        extra_mats = self.get_stored_bone_extra_matrices()
+        if not extra_mats:
+            self.logger.warning(
+                "No 'BoneExMat' buffer found; assuming the Blender rest pose"
+                " is the NIF bind pose for this direct .kf import.")
+
+        # synthetic NiNode per bone, with the NIF bind transform derived from
+        # the Blender rest pose and the stored bone correction matrices
+        fake_nodes = {}
+        arm_mats = {}
+        for bone_name in bone_names:
+            bone = bones[bone_name]
+            bp = Matrix(bone.matrix['ARMATURESPACE'])
+            x = extra_mats.get(bone_name)
+            if x is None:
+                x = Matrix(self.IDENTITY44)
+            x_inv = Matrix(x)
+            x_inv.invert()
+            arm_mats[bone_name] = x_inv * bp
+        for bone_name in bone_names:
+            bone = bones[bone_name]
+            b_arm = arm_mats[bone_name]
+            parent = bone.parent
+            if parent is not None and parent.name in arm_mats:
+                parinv = Matrix(arm_mats[parent.name])
+                parinv.invert()
+                b_local = b_arm * parinv
+            else:
+                b_local = b_arm
+            node = NifFormat.NiNode()
+            node.name = self.get_bone_name_for_nif(bone_name)
+            scale, rot, trans = self.decompose_srt(b_local)
+            node.translation.x = trans.x
+            node.translation.y = trans.y
+            node.translation.z = trans.z
+            node.rotation.m_11 = rot[0][0]
+            node.rotation.m_12 = rot[0][1]
+            node.rotation.m_13 = rot[0][2]
+            node.rotation.m_21 = rot[1][0]
+            node.rotation.m_22 = rot[1][1]
+            node.rotation.m_23 = rot[1][2]
+            node.rotation.m_31 = rot[2][0]
+            node.rotation.m_32 = rot[2][1]
+            node.rotation.m_33 = rot[2][2]
+            node.scale = scale
+            fake_nodes[bone_name] = node
+            self.blocks[bone_name] = node
+            self.names[node] = bone_name
+            x = extra_mats.get(bone_name)
+            if x is None:
+                x = Matrix(self.IDENTITY44)
+            self.bones_extra_matrix[node] = x
+
+        # map NIF node names to Blender bone names
+        lookup = {}
+        for bone_name in bone_names:
+            lookup[bone_name] = bone_name
+            lookup[self.get_bone_name_for_nif(bone_name)] = bone_name
+        self.bone_extend_override = {}
+        extend_mode = self.get_kf_cycle_extend(kf_root.cycle_type)
+        priorities = {}
+        skipped_nodes = {}
+        skipped_types = {}
+        for cb in kf_root.controlled_blocks:
+            try:
+                node_name = str(cb.get_node_name())
+            except Exception:
+                node_name = ''
+            bone_name = lookup.get(node_name)
+            if bone_name is None:
+                bone_name = lookup.get(self.get_bone_name_for_blender(node_name))
+            if bone_name is None:
+                skipped_nodes[node_name] = skipped_nodes.get(node_name, 0) + 1
+                continue
+            node = fake_nodes[bone_name]
+            controller_type = cb.get_controller_type()
+            if controller_type not in (None, '', 'NiTransformController',
+                                       'NiKeyframeController'):
+                key = (controller_type, bone_name)
+                skipped_types[key] = skipped_types.get(key, 0) + 1
+                continue
+            controller = NifFormat.NiTransformController()
+            controller.target = node
+            controller.interpolator = cb.interpolator
+            self.ensure_transform_interpolator_data(controller.interpolator)
+            controller.frequency = 1.0
+            controller.phase = 0.0
+            controller.flags = 8 | (4 if kf_root.cycle_type == 2 else 0)
+            node.add_controller(controller)
+            self.bone_extend_override[node.name] = extend_mode
+            if self.IMPORT_BONEPRIORITIES:
+                try:
+                    priorities[bone_name] = int(cb.priority)
+                except Exception:
+                    pass
+        if skipped_nodes:
+            self.logger.warning(
+                "Direct .kf import: keyframe data for node(s) with no matching"
+                " bone in armature '%s' skipped: %s"
+                % (b_armature.name,
+                   ", ".join(["%s (%i)" % (k, v)
+                              for k, v in sorted(skipped_nodes.items())])))
+        for (controller_type, bone_name), count in sorted(skipped_types.items()):
+            self.logger.warning(
+                "Direct .kf import: unsupported keyframe controller type '%s'"
+                " for bone '%s' (%i block(s)); skipped."
+                % (controller_type, bone_name, count))
+        self.import_armature_animation(b_armature)
+        # priorities as NULL constraints on the pose bones (replace old ones)
+        for bone_name, priority in priorities.iteritems():
+            try:
+                pb = b_armature.getPose().bones[bone_name]
+            except Exception:
+                continue
+            for constr in list(pb.constraints):
+                if constr.name[:9].lower() == 'priority:':
+                    try:
+                        pb.constraints.remove(constr)
+                    except Exception:
+                        pass
+            constr = pb.constraints.append(Blender.Constraint.Type.NULL)
+            constr.name = 'priority:%i' % priority
 
     def import_kf_root(self, kf_root, root):
         """Merge kf into nif.
@@ -3758,41 +3999,16 @@ class NifImport(NifImportExport):
                 node.add_controller(controller)
             # yes! attach interpolator
             controller.interpolator = controlledblock.interpolator
+            # curve extend mode follows the KF sequence cycle type
+            self.bone_extend_override[nodename] = self.get_kf_cycle_extend(
+                kf_root.cycle_type)
             # in case of a NiTransformInterpolator without a data block
             # we still must re-export the interpolator for Oblivion to
             # accept the file
             # so simply add dummy keyframe data for this one with just a single
             # key to flag the exporter to export the keyframe as interpolator
             # (i.e. length 1 keyframes are simply interpolators)
-            if isinstance(controller.interpolator,
-                          NifFormat.NiTransformInterpolator) \
-                and controller.interpolator.data is None:
-                # create data block
-                kfi = controller.interpolator
-                kfi.data = NifFormat.NiTransformData()
-                # fill with info from interpolator
-                kfd = controller.interpolator.data
-                # copy rotation
-                kfd.num_rotation_keys = 1
-                kfd.rotation_type = NifFormat.KeyType.LINEAR_KEY
-                kfd.quaternion_keys.update_size()
-                kfd.quaternion_keys[0].time = 0.0
-                kfd.quaternion_keys[0].value.x = kfi.rotation.x
-                kfd.quaternion_keys[0].value.y = kfi.rotation.y
-                kfd.quaternion_keys[0].value.z = kfi.rotation.z
-                kfd.quaternion_keys[0].value.w = kfi.rotation.w
-                # copy translation
-                if kfi.translation.x < -1000000:
-                    # invalid, happens in fallout 3, e.g. h2haim.kf
-                    self.logger.warn("ignored NaN in interpolator translation")
-                else:
-                    kfd.translations.num_keys = 1
-                    kfd.translations.keys.update_size()
-                    kfd.translations.keys[0].time = 0.0
-                    kfd.translations.keys[0].value.x = kfi.translation.x
-                    kfd.translations.keys[0].value.y = kfi.translation.y
-                    kfd.translations.keys[0].value.z = kfi.translation.z
-                # ignore scale, usually contains invalid data in interpolator
+            self.ensure_transform_interpolator_data(controller.interpolator)
 
             # save priority for future reference
             # (priorities will be stored into the name of a NULL constraint on

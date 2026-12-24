@@ -28,11 +28,25 @@ Fixed
 - EXPORT_BONESPERVERTEX is clamped to 4 for Oblivion/FO3; EXPORT_BONESPERPARTITION to 18.
 - Import: vanilla 20.0.0.4 skeleton.nif/skeletonbeast.nif recognised as armature; Oblivion
   and FO3 KFs import at 30 fps (was 35 fps for vanilla BSpline KFs); imported quaternions
-  are hemisphere-aligned.
+  are hemisphere-aligned; keyframe curve extend modes now follow the KF sequence cycle type
+  (loop -> cyclic, clamp -> constant).
 
 Added
+- Batch KF export: with EXPORT_ANIM_ALL_ACTIONS ("All Actions -> Sequences") enabled in
+  Export Animation Only (.kf) mode, every action of the armature is written to its own .kf.
+  AnimGroup-style action names map to canonical sequence names and classic lower-case file
+  names (Idle -> idle.kf, AttackLeft_HandToHand -> handtohandattackleft.kf,
+  Idle_HandToHand -> handtohandidle.kf, Forward -> forward.kf, ...); per-action text keys
+  come from "Anim:<ActionName>" buffers.
+- Direct .kf import onto the selected armature (no NIF import needed): select one armature
+  and Import the .kf file. NIF bind transforms are reconstructed from the Blender rest pose
+  plus the BoneExMat buffer; the imported action has the same channels/curves as a merged
+  NIF+KF import; controlled-block priorities become priority:N constraints on pose bones.
 - Config/UI: EXPORT_ANIM_ALL_ACTIONS ("All Actions -> Sequences"),
   EXPORT_KF_OLD_HEADER ("Old KF Header (20.0.0.4)"), EXPORT_ANIMCYCLE (loop/reverse/clamp).
+- Headless regression harness (separate local repo blender249-nif-harness): Blender 2.49b
+  background cases + PyFFI 2.2.3 verification covering KF semantics, batch export, manager
+  graphs, geometry gating and merged/direct import equivalence.
 
 Fixed (earlier)
 -----

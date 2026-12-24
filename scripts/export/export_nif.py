@@ -198,6 +198,44 @@ def _anim_group_for_filebase(filebase):
     return group, base
 
 
+def _sanitize_kf_base(name):
+    """Turn an action name into a safe, lower-case .kf file base name."""
+    out = []
+    for ch in (name or ''):
+        if ch.isalnum() or ch in ('_', '-'):
+            out.append(ch)
+        elif ch in (' ',):
+            continue
+        else:
+            out.append('_')
+    return ''.join(out).lower() or 'anim'
+
+
+def _kf_identity_for_action(action_name):
+    """Return (sequence_name, output_file_base) for batch .kf export.
+
+    Action names that follow the AnimGroup naming (Idle_HandToHand,
+    AttackLeft_HandToHand, Forward, ...) map to the canonical sequence
+    name and to the classic lower-case file name used by Oblivion
+    (handtohandidle.kf, handtohandattackleft.kf, forward.kf, ...).
+    Unknown names are used as sequence name and sanitized as file name.
+    """
+    base, suffix, matched = _anim_parse_name(action_name)
+    if not matched:
+        return action_name, _sanitize_kf_base(action_name)
+    group = ANIM_BASE_GROUPS[base][0]
+    if suffix and (base == 'idle' or base.startswith('attack')):
+        suffix_canon = suffix
+        prefix_lower = suffix.lower()
+        for prefix, canonical in ANIM_WEAPON_PREFIXES:
+            if suffix.lower() in (prefix, canonical.lower()):
+                suffix_canon = canonical
+                prefix_lower = prefix
+                break
+        return group + '_' + suffix_canon, prefix_lower + base
+    return group, base
+
+
 def _normalize_quat(q):
     """Return a unit quaternion (identity if degenerate)."""
     n = math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
@@ -1548,7 +1586,7 @@ class NifExport(NifImportExport):
         """Return [(action, bone_ipos, f0, f1)] usable for this armature."""
         active = arm_obj.getAction()
         actions = []
-        if self.kf_only or not getattr(self, 'EXPORT_ANIM_ALL_ACTIONS', False):
+        if not getattr(self, 'EXPORT_ANIM_ALL_ACTIONS', False):
             if active is not None:
                 actions = [active]
         else:
@@ -1583,7 +1621,7 @@ class NifExport(NifImportExport):
         if self.anim_mode != 'kf_only':
             return False
         for arm_obj, node in self._exported_armatures:
-            if self._action_bone_ipos(arm_obj, arm_obj.getAction()):
+            if self._armature_actions(arm_obj, clip_scene=False):
                 return True
         return False
 
@@ -1994,23 +2032,51 @@ class NifExport(NifImportExport):
         cycle = self._cycle_for_base(base2 if matched else None, default=2)
         return seq_name, cycle
 
+    def _kf_header_tuple(self):
+        """Return (version, user_version, user_version2) for a .kf file.
+
+        Oblivion defaults to the newest 20.0.0.5 header; the GUI toggle
+        'Old KF Header (20.0.0.4)' writes the classic 20.0.0.4 / uv 10
+        header (vanilla KFs)."""
+        if self.EXPORT_VERSION == 'Oblivion' and getattr(
+            self, 'EXPORT_KF_OLD_HEADER', False):
+            return (0x14000004, 10, 11)
+        if self.EXPORT_VERSION == 'Oblivion':
+            return (self.version, 11, 11)
+        return (self.version, 11, 34)
+
+    def _write_kf_root(self, seq, filename, header):
+        version, user_version, user_version2 = header
+        data = NifFormat.Data(version=version,
+                              user_version=user_version,
+                              user_version2=user_version2)
+        data.roots = [seq]
+        self.logger.info(
+            "Writing .kf file '%s' (sequence '%s', %g..%g s, cycle %i,"
+            " %i controlled blocks, header 0x%08X)"
+            % (filename, seq.name, seq.start_time, seq.stop_time,
+               seq.cycle_type, seq.num_controlled_blocks, version))
+        stream = open(filename, "wb")
+        try:
+            data.write(stream)
+        finally:
+            stream.close()
+
     def write_oblivion_kf_file(self):
         """Build and write a standalone Oblivion/FO3 .kf from the first
-        exported armature with a usable active action."""
+        exported armature with usable action keyframes.  With the 'All
+        Actions -> Sequences' toggle every action of that armature is written
+        to its own <action>.kf file (batch export)."""
+        targets = []
         arm_obj = None
-        entry = None
         for arm, node in self._exported_armatures:
-            action = arm.getAction()
-            ipos = self._action_bone_ipos(arm, action)
-            if not ipos:
-                continue
-            rng = self._action_frame_bounds(ipos, clip_scene=True)
-            if rng is None:
-                continue
-            arm_obj = arm
-            entry = (action, ipos, rng[0], rng[1])
-            break
-        if entry is None:
+            acts = self._armature_actions(arm, clip_scene=True)
+            if acts:
+                arm_obj = arm
+                for (action, ipos, f0, f1) in acts:
+                    targets.append((action, ipos, f0, f1))
+                break
+        if not targets:
             raise NifExportError(
                 "No armature action found for .kf export. Assign an action to"
                 " the armature with keyframes on its bones and try again.")
@@ -2018,48 +2084,42 @@ class NifExport(NifImportExport):
             self.logger.warning(
                 "Multiple armatures exported; .kf is built from '%s' only."
                 % arm_obj.name)
-        action, ipos, f0, f1 = entry
-        seq_name, cycle = self._seq_identity_for_kf(action)
-        palette = self.create_block("NiStringPalette")
-        seq = self._build_ob_sequence(
-            arm_obj, action, ipos, f0, f1, seq_name, cycle,
-            False, None, None, palette,
-            self._default_anim_priority(False), None)
-        if seq.target_name and seq.target_name != 'Bip01':
-            self.logger.warning(
-                "KF accum root is '%s' (expected 'Bip01' for Oblivion"
-                " actors). Set 'Anim Target Name' if this is wrong."
-                % seq.target_name)
-        # header: 20.0.0.5 (uv 11) by default; optional 20.0.0.4 (uv 10)
-        if self.EXPORT_VERSION == 'Oblivion' \
-            and getattr(self, 'EXPORT_KF_OLD_HEADER', False):
-            version = 0x14000004
-            user_version = 10
-            user_version2 = 11
-        elif self.EXPORT_VERSION == 'Oblivion':
-            version = self.version
-            user_version = 11
-            user_version2 = 11
-        else:  # Fallout 3
-            version = self.version
-            user_version = 11
-            user_version2 = 34
-        data = NifFormat.Data(version=version,
-                              user_version=user_version,
-                              user_version2=user_version2)
-        data.roots = [seq]
-        self.filename = Blender.sys.join(self.filepath, self.filebase + ".kf")
-        self.logger.info(
-            "Writing .kf file '%s' (sequence '%s', %g..%g s, cycle %i,"
-            " header 0x%08X)" % (self.filename, seq_name, seq.start_time,
-                                 seq.stop_time, cycle, version))
-        stream = open(self.filename, "wb")
-        try:
-            data.write(stream)
-        finally:
-            stream.close()
-        self._last_kf_root = seq
-        return seq
+        batch = bool(getattr(self, 'EXPORT_ANIM_ALL_ACTIONS', False))
+        if batch and len(targets) > 1:
+            self.logger.info(
+                "Batch .kf export: %i actions of armature '%s' -> %i files."
+                % (len(targets), arm_obj.name, len(targets)))
+        header = self._kf_header_tuple()
+        priority = self._default_anim_priority(False)
+        written = []
+        last_seq = None
+        for (action, ipos, f0, f1) in targets:
+            if batch:
+                seq_name, outbase = _kf_identity_for_action(action.name)
+                base_token, suffix, matched = _anim_parse_name(action.name)
+                cycle = self._cycle_for_base(
+                    base_token if matched else None, default=2)
+            else:
+                seq_name, cycle = self._seq_identity_for_kf(action)
+                outbase = self.filebase
+            palette = self.create_block("NiStringPalette")
+            seq = self._build_ob_sequence(
+                arm_obj, action, ipos, f0, f1, seq_name, cycle,
+                False, None, None, palette, priority, None)
+            if seq.target_name and seq.target_name != 'Bip01':
+                self.logger.warning(
+                    "KF accum root '%s' is not 'Bip01' (sequence '%s')."
+                    " Set 'Anim Target Name' if this is wrong."
+                    % (seq.target_name, seq_name))
+            filename = Blender.sys.join(self.filepath, outbase + ".kf")
+            self._write_kf_root(seq, filename, header)
+            written.append(filename)
+            last_seq = seq
+        self._last_kf_root = last_seq
+        self.kf_output_files = written
+        if written:
+            self.filename = written[-1]
+        return last_seq
 
     def _ensure_animated_bsx(self, root_block):
         """Make sure BSXFlags has the Animated bit (bit 0) for a NIF that
