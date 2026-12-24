@@ -1,7 +1,40 @@
 Changelog -- NIF Scripts 2.5.9 Fixes
 =======================================
 
+2026-12-24 -- Oblivion/FO3 animation export + import rewrite
+------------------------------------------------------------
 Fixed
+- KF export (Oblivion/FO3) rewritten: every armature bone is keyed at every frame of the
+  action (rotation + translation + scale); unanimated bones get constant rest keys instead
+  of missing/no-data blocks (fixes stale-pose leaks and 117 -> 139 no-data blocks).
+- Action-relative time base: first keyed frame is time 0; sequence stop time now comes
+  from the action's keyed range, not (end - start) of the scene (which produced stop <
+  start when the scene started at frame != 1).
+- Sequence name derived from the file name (AnimGroup table) or Anim Seq Name; cycle type
+  auto (LOOP for idle/movement, CLAMP for attacks/casts/equip/death) instead of hard-coded
+  CLAMP; text keys default to start/end instead of the Morrowind "Idle: Start" text.
+- Per-frame sampling replaces sparse keyframe-point export (Bezier/constant interpolation
+  and mismatched channel key times are no longer lost).
+- Quaternion keys normalised and hemisphere-aligned; single constant scale keys no longer
+  dropped; priorities default to 30 for KFs (constraints override).
+- KF header option: 20.0.0.5 (default) or 20.0.0.4 via "Old KF Header (20.0.0.4)".
+- Default rest controllers/interpolators are only added to skeleton*.nif geometry exports
+  and geometry+animation exports; geometry-only body parts and .kf-only exports stay clean.
+- Geometry + Animation (.nif) for Oblivion/FO3 now builds a NiControllerManager ->
+  NiMultiTargetTransformController + NiControllerSequence graph (object palette, string
+  palette, BSXFlags Animated bit); active action or all armature actions ("All Actions ->
+  Sequences" toggle). Works for controlled skeletons (Orcus/Growlf) and animated objects.
+- KF-only export no longer builds meshes/materials/collision/MOPP and ignores flatten skin.
+- EXPORT_BONESPERVERTEX is clamped to 4 for Oblivion/FO3; EXPORT_BONESPERPARTITION to 18.
+- Import: vanilla 20.0.0.4 skeleton.nif/skeletonbeast.nif recognised as armature; Oblivion
+  and FO3 KFs import at 30 fps (was 35 fps for vanilla BSpline KFs); imported quaternions
+  are hemisphere-aligned.
+
+Added
+- Config/UI: EXPORT_ANIM_ALL_ACTIONS ("All Actions -> Sequences"),
+  EXPORT_KF_OLD_HEADER ("Old KF Header (20.0.0.4)"), EXPORT_ANIMCYCLE (loop/reverse/clamp).
+
+Fixed (earlier)
 -----
 - Matrix33 crash during Oblivion/FO3 export (export_nif.py)
   Bones lacking IPO data caused: AttributeError: 'Matrix33' object has no attribute 'x'

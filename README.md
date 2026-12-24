@@ -1,64 +1,112 @@
 Fix blender 2.49b NIFscripts 2.5.9 Oblivion creature export crashes
 
-- Replace collisonobject for creatures (flags=1)
-- Add default NiTransformController+Interpolator to bones without IPO (all
-  Oblivion/FO3 exports, including animation exports and skeleton files)
-- Cap skin partitions at 18 bones per partition for Oblivion/FO3
-  (the engine's hardware skinning constant budget: BoneMatrix3 c31..c84)
+Oblivion / Fallout 3 animation, skinning and import patch for Blender 2.49b NIF Scripts 2.5.9.
+
+- Replace collision object for creatures (bhkBlendCollisionObject, flags=9) using the
+  per-object OblivionLayer property
+- Rest-pose default NiTransformController + NiTransformInterpolator on every bone that needs
+  one: skeleton*.nif geometry exports and geometry+animation (NiControllerManager) exports.
+  Geometry-only body parts and .kf-only exports do not get extra controllers (vanilla body
+  parts have none).
+- Cap skin partitions at 18 bones per partition for Oblivion/FO3 (the engine's hardware
+  skinning constant budget: BoneMatrix3 c31..c84) and clamp bones per vertex to 4
+- Fold discarded vertex weight into the strongest remaining influence so weight totals stay 1;
+  keep empty bones so skin bone indices stay valid
 - Preserve NiTexturingProperty for glow materials
-- Set collision layer via object property instead of global option (the
-  per-object layer now also selects the creature collision object)
+- Set collision layer via object property instead of global option
 
-6/11/26: Line 3138 — Fixed Matrix33 crash in export_bones. Changed interp.rotation.x = node.rotation.x etc. to use node.rotation.get_scale_quat() which correctly converts the rotation matrix to a quaternion.
-Line 2628 — Added a call to trishape._pre_reduce_vertex_weights(4) before update_bind_position() and update_skin_partition(). This pre-reduces each vertex to at most 4 bone influences (with renormalization) so the partition creation doesn't need to drop any bones itself — preventing the "Lost vertex weights" crash.
-"Bin\Blender\pyffi\formats\nif\underscore_underscore_init_underscore_underscore.py": 3. Line 6835 — Added the new _pre_reduce_vertex_weights() method to the NiGeometry class.
-Bin\Blender\.blender\scripts\bpymodules\nif_common.py: EXPORT_BONESPERPARTITION default, GUI slider max and Oblivion/FO3
-game defaults are kept at 18 (the native engine limit). Values above 18 in a
-saved config are clamped to 18 at export time with a warning.
+## Animation export (Oblivion / Fallout 3)
 
-6/15: 
-- Import seams and "glowing nostrils" from split normals (import_nif.py)
-  NIF files with split-per-face normals imported with hard-edge seams.
-  Added IMPORT_MERGE_VERTICES_BY_POSITION option. Coincident vertices are
-  merged only when they share a normal, so UV seams close while authored
-  hard edges (split normals) are preserved instead of being smoothed away.
+**Export Animation Only (.kf)** is rebuilt:
 
-Changed
--------
-- EXPORT_BONESPERPARTITION default/GUI max/Oblivion+FO3 defaults capped at 18
-  (Oblivion hardware skinning reserves only 54 BoneMatrix3 constant registers)
-- _pre_reduce_vertex_weights() folds discarded weight into the strongest
-  remaining influence and keeps empty bones in the skin instance so bone
-  indices stay valid
-- Default controller/interpolator fix now also runs for animation exports and
-  skeleton files, and avoids stacking duplicate controllers
-- Collision-layer object property now also drives the collision object type
-- Pad & Sort Bones is auto-disabled when the bone counts don't match
-  (update_skin_partition would otherwise raise)
+- Keys every bone in the armature: animated bones are sampled at every frame of the
+  action (translation, rotation and scale all populated); unanimated bones get constant
+  rest keys at start and end. No more stale-pose leaks from bones missing in a KF, and no
+  `data = None` controller links.
+- Action-relative time base: the first keyed frame of the action is time 0; sequence
+  start/stop, key times and text keys all use the same base. The sequence stop time is
+  derived from the action's keyed range (clipped with a warning to the scene frame range).
+- AnimGroup sequence name derived from the file name (`idle.nif` -> `Idle`,
+  `handtohandattackleft.nif` -> `AttackLeft_HandToHand`, `handtohandidle.nif` ->
+  `Idle_HandToHand`, `runforward.nif` -> `FastForward`, `handtohandequip.nif` -> `Equip`, ...)
+  or set explicitly in "Anim Seq Name".
+- Cycle type: looping groups (idle, movement, turns, *idle) are written CYCLE_LOOP; attacks,
+  casts, equip/unequip, death, recoil, stagger are CYCLE_CLAMP. Override with the
+  `EXPORT_ANIMCYCLE` config value (`loop`, `reverse`, `clamp`).
+- Text keys: `start` at 0 and `end` at stop by default. An "Anim" text buffer is optional
+  (one `frame/Value` per line, e.g. `1/start`, `10/Hit`, `12/a:R`, `20/end`); missing required
+  notes for the AnimGroup class (Hit, a:L/a:R, Attach/Detach, Attack, Hold/Release) are
+  reported as warnings.
+- Quaternions are normalized and hemisphere-aligned (no q/-q sign flips between keys).
+- Bone priority from pose-bone "priority:N" NULL constraints, else "Bone Priority" config,
+  else 30 for standalone KFs (0 for embedded NiControllerManager sequences).
+- Accumulation root ("Anim Target Name") defaults to `Bip01` or the armature's root bone.
+- KF header: 20.0.0.5 (latest) by default; toggle "Old KF Header (20.0.0.4)" writes the
+  20.0.0.4 header (user version 10) used by vanilla Oblivion KFs.
 
-Added
------
-- Bone Renamer script (object/object_niftools_rename_bones.py)
-  Renames bones from a .txt mapping file. Supports comma-separated sources,
-  prefix matching (pelvis matches pelvis_1, pelvis_2_1, etc.), updates
-  vertex groups and animation channels.
-  Format: pelvis, pants = Bip01 Pelvis
+**Export Geometry + Animation (.nif)** for Oblivion/FO3 now writes an embedded
+`NiControllerManager` graph (for controlled skeletons such as Orcus/Growlf skeletons and
+animated objects):
 
-- Import GUI toggle: "Merge Vertices By Position (Fix Seams)"
+- root controller -> NiControllerManager -> NiMultiTargetTransformController + one
+  NiControllerSequence per exported armature action (the active action, or every armature
+  action with the "All Actions -> Sequences" toggle), a shared NiStringPalette and a
+  NiDefaultAVObjectPalette listing every named node.
+- Every bone gets a rest-pose default NiTransformController/interpolator and a controlled
+  block in each sequence (full keys, same sampler as the KF export). Nodes in sequences are
+  listed as MTTC extra targets and BSXFlags gets the Animated bit.
+- Sequence names are the Blender action names; use text buffers named `Anim:<ActionName>`
+  for per-action text keys (the active action also reads the plain "Anim" buffer).
+- Controlled-skeleton workflow (Orcus/Growlf skeletons with extra scale/control bones):
+  import `skeleton.nif` (20.0.0.4 or 20.0.0.5), create/rename the armature actions to the
+  sequence names you want (`Idle`, `Open`, `ScaleBig`, ...), tick "All Actions -> Sequences"
+  if there is more than one action, and export with "Export Geometry + Animation (.nif)".
+  The exported skeleton carries the NiControllerManager graph with one sequence per action
+  and rest-pose defaults on every bone.
 
-Files
------
-.\.blender\scripts\export\export_nif.py
-.\pyffi\formats\nif\__init__.py
-.\.blender\scripts\bpymodules\nif_common.py
-.\.blender\scripts\import\import_nif.py
-.\.blender\scripts\object\object_niftools_rename_bones.py
+## Import
 
-Usage
------
-How to use; Locate Blender 2.49 scripts folder (e.g., Blender2.49\Bin\Blender\) use the folders in update there
-Download modified version and overwrite.
+- Oblivion 20.0.0.4 `skeleton.nif` / `skeletonbeast.nif` files are recognised as armatures
+  (vanilla goblin/xivilai skeletons used to import as loose Empties).
+- Oblivion/FO3 KFs import at 30 fps (the key-time heuristic used to pick 35 fps for vanilla
+  BSpline KFs and changed the scene frame rate).
+- Quaternion keys are hemisphere-aligned when inserted into pose curves.
+- "Merge Vertices By Position" keeps coincident vertices with different normals separate
+  (preserves authored hard edges / split normals) and no longer discards imported normals.
 
-Particles still don't work, iirc there was a civ4 script where it does, might be an idea for a future update.
+## Files
 
-All credit to the Nifskope team, this is just a small patch for a very old tool for an even older gamee
+```
+scripts/export/export_nif.py       -> Blender2.49\Bin\Blender\.blender\scripts\export\export_nif.py
+scripts/import/import_nif.py       -> Blender2.49\Bin\Blender\.blender\scripts\import\import_nif.py
+scripts/bpymodules/nif_common.py   -> Blender2.49\Bin\Blender\.blender\scripts\bpymodules\nif_common.py
+pyffi/formats/nif/__init__.py      -> Blender2.49\Bin\Blender\pyffi\formats\nif\__init__.py
+```
+
+## Usage
+
+Back up your Blender 2.49b `Bin\Blender` folder, then copy the four files above over the
+existing ones in your Blender 2.49b install (e.g. `D:\Blender\Bin\Blender\`). Delete any
+stale `.pyc` next to the replaced scripts if Blender does not pick up the changes.
+
+Six-part history kept from earlier revisions:
+
+6/11/26: Line 3138 - Fixed Matrix33 crash in export_bones by using
+node.rotation.get_scale_quat() instead of reading quaternion components from the matrix.
+Line 2628 - Added trishape._pre_reduce_vertex_weights(4) before update_bind_position() and
+update_skin_partition() so partition creation does not hit the "Lost vertex weights" crash.
+pyffi/formats/nif/__init__.py: added _pre_reduce_vertex_weights() to NiGeometry. Earlier
+revisions raised EXPORT_BONESPERPARTITION from 18 to 32; that is reverted to the native 18
+limit.
+
+6/15: Import seams and "glowing nostrils" from split normals (import_nif.py); added
+IMPORT_MERGE_VERTICES_BY_POSITION.
+
+A bone renamer script (`object_niftools_rename_bones.py`) was mentioned in older notes but
+is not part of this repository snapshot.
+
+Particles still don't work, iirc there was a civ4 script where it does, might be an idea for
+a future update.
+
+All credit to the Nifskope team, this is just a small patch for a very old tool for an even
+older game.

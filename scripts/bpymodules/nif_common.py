@@ -400,6 +400,9 @@ class NifConfig:
         EXPORT_ANIMTARGETNAME = '',
         EXPORT_ANIMPRIORITY = 0,
         EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES = False,
+        EXPORT_ANIMCYCLE = '', # '' = auto from AnimGroup; 'loop', 'clamp', 'reverse'
+        EXPORT_ANIM_ALL_ACTIONS = False, # embedded NIF: all armature actions -> sequences
+        EXPORT_KF_OLD_HEADER = False, # Oblivion .kf: write 20.0.0.4 header (uv 10)
         PROFILE = '', # name of file where Python profiler dumps the profile; set to empty string to turn off profiling
         IMPORT_EXPORTEMBEDDEDTEXTURES = False,
         EXPORT_OPTIMIZE_MATERIALS = True,
@@ -841,6 +844,14 @@ class NifConfig:
                 text = "Ignore Blender Anim Props",
                 event_name = "EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES",
                 num_items = 2, item = 1)  
+            self.draw_toggle(
+                text = "Old KF Header (20.0.0.4)",
+                event_name = "EXPORT_KF_OLD_HEADER",
+                num_items = 2, item = 0)
+            self.draw_toggle(
+                text = "All Actions -> Sequences",
+                event_name = "EXPORT_ANIM_ALL_ACTIONS",
+                num_items = 2, item = 1)
             self.draw_y_sep()
 
             self.draw_toggle(
@@ -1372,6 +1383,9 @@ class NifConfig:
             self.config["EXPORT_MW_NIFXNIFKF"] = False
             self.config["EXPORT_MW_BS_ANIMATION_NODE"] = False
             self.config["EXPORT_EXTRA_SHADER_TEXTURES"] = True
+            self.config["EXPORT_ANIMCYCLE"] = ''
+            self.config["EXPORT_ANIM_ALL_ACTIONS"] = False
+            self.config["EXPORT_KF_OLD_HEADER"] = False
             # set default settings per game
             if self.config["EXPORT_VERSION"] == "Morrowind":
                 self.config["EXPORT_FORCEDDS"] = False
@@ -1588,6 +1602,10 @@ class NifConfig:
             self.config["EXPORT_EXTRA_SHADER_TEXTURES"] = not self.config["EXPORT_EXTRA_SHADER_TEXTURES"]
         elif evName == "EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES":
             self.config["EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES"] = not self.config["EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES"]
+        elif evName == "EXPORT_KF_OLD_HEADER":
+            self.config["EXPORT_KF_OLD_HEADER"] = not self.config["EXPORT_KF_OLD_HEADER"]
+        elif evName == "EXPORT_ANIM_ALL_ACTIONS":
+            self.config["EXPORT_ANIM_ALL_ACTIONS"] = not self.config["EXPORT_ANIM_ALL_ACTIONS"]
         Draw.Redraw(1)
 
     def gui_event(self, evt, val):

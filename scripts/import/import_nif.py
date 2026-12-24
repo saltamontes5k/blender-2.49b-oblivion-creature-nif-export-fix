@@ -89,7 +89,20 @@ class NifImport(NifImportExport):
                          [ 0.0, 0.0, 0.0, 1.0] )
     # degrees to radians conversion constant
     D2R = 3.14159265358979/180.0
-    
+
+    def align_quat(self, prev, quat):
+        """Return quat, negated if needed so that it lies in the same
+        hemisphere as prev.  Keeps consecutive keyframe quaternions on the
+        shortest path (no q/-q sign flips between keys)."""
+        if prev is None:
+            return quat
+        dot = (prev.w * quat.w + prev.x * quat.x
+               + prev.y * quat.y + prev.z * quat.z)
+        if dot < 0.0:
+            return Blender.Mathutils.Quaternion(
+                [-quat.w, -quat.x, -quat.y, -quat.z])
+        return quat
+
     def __init__(self, **config):
         """Main import function: open file and import all trees."""
 
@@ -842,6 +855,7 @@ class NifImport(NifImportExport):
             # go through all armature pose bones
             # see http://www.elysiun.com/forum/viewtopic.php?t=58693
             self.msg_progress('Importing Animations')
+            last_quats = {}
             for bone_name, b_posebone in b_armature.getPose().bones.items():
                 # denote progress
                 self.msg_progress('Animation: %s' % bone_name)
@@ -944,6 +958,8 @@ class NifImport(NifImportExport):
                             # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
                             quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
                             rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                            rot = self.align_quat(last_quats.get(bone_name), rot)
+                            last_quats[bone_name] = rot
                             b_posebone.quat = rot
                             b_posebone.insertKey(b_armature, frame,
                                                  [Blender.Object.Pose.ROT])
@@ -1060,6 +1076,8 @@ class NifImport(NifImportExport):
 
                             quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
                             rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                            rot = self.align_quat(last_quats.get(bone_name), rot)
+                            last_quats[bone_name] = rot
                             b_posebone.quat = rot
                             b_posebone.insertKey(b_armature, frame, [Blender.Object.Pose.ROT]) # this is very slow... :(
                             # fill optimizer dictionary
@@ -1081,6 +1099,8 @@ class NifImport(NifImportExport):
                             # q1.toMatrix() * q2.toMatrix() == CrossQuats(q2, q1).toMatrix()
                             quatVal = CrossQuats(niBone_bind_quat_inv, quat) # Rchannel = Rtotal * inverse(Rbind)
                             rot = CrossQuats(CrossQuats(extra_matrix_quat_inv, quatVal), extra_matrix_quat) # C' = X * C * inverse(X)
+                            rot = self.align_quat(last_quats.get(bone_name), rot)
+                            last_quats[bone_name] = rot
                             b_posebone.quat = rot
                             b_posebone.insertKey(b_armature, frame,
                                                  [Blender.Object.Pose.ROT])
@@ -2634,6 +2654,11 @@ class NifImport(NifImportExport):
 
     def get_frames_per_second(self, roots):
         """Scan all blocks and return a reasonable number for FPS."""
+        # Oblivion and Fallout 3 animations are authored and played at 30 fps.
+        # The key-time heuristic below otherwise picks 35 fps for vanilla
+        # BSpline KFs (e.g. goblin idle.kf) and changes the scene frame rate.
+        if self.version in (0x14000004, 0x14000005, 0x14020007):
+            return 30
         # find all key times
         key_times = []
         for root in roots:
@@ -2712,7 +2737,7 @@ class NifImport(NifImportExport):
         # or importing an Oblivion or Fallout 3 skeleton:
         # do all NiNode's as bones
         if self.IMPORT_SKELETON == 1 or (
-            self.version in (0x14000005, 0x14020007) and
+            self.version in (0x14000004, 0x14000005, 0x14020007) and
             self.filebase.lower() in ('skeleton', 'skeletonbeast')):
             
             if not isinstance(niBlock, NifFormat.NiNode):

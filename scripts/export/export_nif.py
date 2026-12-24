@@ -15,6 +15,7 @@ This script exports Netimmerse and Gamebryo .nif files from Blender.
 
 from itertools import izip
 import logging
+import math
 
 import Blender
 from Blender import Ipo # for all the Ipo curve constants
@@ -64,6 +65,155 @@ import pyffi.spells.nif.fix
 
 class NifExportError(StandardError):
     pass
+
+
+# ---------------------------------------------------------------------------
+# Oblivion / Fallout 3 animation tables
+# ---------------------------------------------------------------------------
+# weapon/movement prefixes used by Oblivion .kf file names
+ANIM_WEAPON_PREFIXES = (
+    ('handtohand', 'HandToHand'),
+    ('onehand', 'OneHand'),
+    ('twohand', 'TwoHand'),
+    ('bow', 'Bow'),
+    ('staff', 'Staff'),
+    ('sneak', 'Sneak'),
+    ('swim', 'Swim'),
+)
+
+# base token -> (AnimGroup base name, looping?)
+ANIM_BASE_GROUPS = {
+    'idle': ('Idle', True),
+    'forward': ('Forward', True),
+    'backward': ('Backward', True),
+    'left': ('Left', True),
+    'right': ('Right', True),
+    'runforward': ('FastForward', True),
+    'runbackward': ('FastBackward', True),
+    'runleft': ('FastLeft', True),
+    'runright': ('FastRight', True),
+    'fastforward': ('FastForward', True),
+    'fastbackward': ('FastBackward', True),
+    'fastleft': ('FastLeft', True),
+    'fastright': ('FastRight', True),
+    'turnleft': ('TurnLeft', True),
+    'turnright': ('TurnRight', True),
+    'equip': ('Equip', False),
+    'unequip': ('Unequip', False),
+    'attack': ('Attack', False),
+    'attackleft': ('AttackLeft', False),
+    'attackright': ('AttackRight', False),
+    'attackpower': ('AttackPower', False),
+    'attackleftpower': ('AttackLeftPower', False),
+    'attackrightpower': ('AttackRightPower', False),
+    'attackforwardpower': ('AttackForwardPower', False),
+    'attackbackpower': ('AttackBackPower', False),
+    'attackbow': ('AttackBow', False),
+    'bash': ('Bash', False),
+    'block': ('Block', False),
+    'blockidle': ('BlockIdle', True),
+    'blockattack': ('BlockAttack', False),
+    'blockhit': ('BlockHit', False),
+    'castself': ('CastSelf', False),
+    'casttouch': ('CastTouch', False),
+    'casttarget': ('CastTarget', False),
+    'death': ('Death', False),
+    'recoil': ('Recoil', False),
+    'stagger': ('Stagger', False),
+    'dodgeback': ('DodgeBack', False),
+    'dodgeleft': ('DodgeLeft', False),
+    'dodgeright': ('DodgeRight', False),
+    'specialidle': ('SpecialIdle', True),
+}
+
+# required text-key notes per AnimGroup base (lower case tokens).
+# Missing notes are reported as warnings; the timing itself is authored by
+# the animator in the 'Anim' text buffer.
+ANIM_REQUIRED_NOTES = {
+    'equip': ('attach',),
+    'unequip': ('detach',),
+    'attackleft': ('hit', 'a:r'),
+    'attackright': ('hit', 'a:l'),
+    'attack': ('hit',),
+    'attackpower': ('hit',),
+    'attackleftpower': ('hit',),
+    'attackrightpower': ('hit',),
+    'attackforwardpower': ('hit',),
+    'attackbackpower': ('hit',),
+    'attackbow': ('attach', 'hold', 'release'),
+    'bash': ('hit',),
+    'blockattack': ('attack',),
+    'castself': ('hit',),
+    'casttouch': ('hit',),
+    'casttarget': ('hit',),
+}
+
+
+def _anim_tokens(name):
+    """Lower-case base name without .kf/.nif extension."""
+    low = (name or '').strip().lower()
+    if low.endswith('.kf') or low.endswith('.nif'):
+        low = low[:-4]
+    return low
+
+
+def _anim_parse_name(name):
+    """Parse a KF file base name or an AnimGroup/action name.
+
+    Returns (base_token, prefix_suffix_or_None, matched).  Examples:
+      'handtohandattackleft' -> ('attackleft', 'HandToHand', True)
+      'AttackLeft_HandToHand' -> ('attackleft', 'handtohand', True)
+      'idle'                  -> ('idle', None, True)
+      'Open'                  -> ('open', None, False)
+    """
+    low = _anim_tokens(name)
+    parts = low.split('_')
+    head = parts[0]
+    if head in ANIM_BASE_GROUPS:
+        suffix = None
+        if len(parts) > 1 and parts[1]:
+            suffix = parts[1]
+        return head, suffix, True
+    for prefix, suffix in ANIM_WEAPON_PREFIXES:
+        if low.startswith(prefix):
+            rest = low[len(prefix):]
+            if rest in ANIM_BASE_GROUPS:
+                return rest, suffix, True
+    return low, None, False
+
+
+def _anim_group_for_filebase(filebase):
+    """Return (AnimGroup sequence name, base token or None) for a .kf file."""
+    base, suffix, matched = _anim_parse_name(filebase)
+    if not matched:
+        return filebase, None
+    group = ANIM_BASE_GROUPS[base][0]
+    if suffix and (base == 'idle' or base.startswith('attack')):
+        suffix_name = suffix
+        for prefix, canonical in ANIM_WEAPON_PREFIXES:
+            if suffix.lower() in (prefix, canonical.lower()):
+                suffix_name = canonical
+                break
+        return group + '_' + suffix_name, base
+    return group, base
+
+
+def _normalize_quat(q):
+    """Return a unit quaternion (identity if degenerate)."""
+    n = math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    if n < 1e-12:
+        q = Blender.Mathutils.Quaternion()
+        q.w = 1.0
+        q.x = 0.0
+        q.y = 0.0
+        q.z = 0.0
+        return q
+    q.w /= n
+    q.x /= n
+    q.y /= n
+    q.z /= n
+    return q
+
 
 # main export class
 class NifExport(NifImportExport):
@@ -201,6 +351,37 @@ class NifExport(NifImportExport):
         # shortcut to export logger
         self.logger = logging.getLogger("niftools.blender.export")
 
+        # Animation export mode for Oblivion/FO3.  Those games need their own
+        # semantics; everything else keeps the legacy code paths.
+        #   'geometry' : geometry only (no keyframe data)
+        #   'manager'  : geometry + embedded NiControllerManager sequences
+        #   'kf_only'  : standalone .kf with full per-bone keys
+        #   'legacy'   : Morrowind, Civ4, ...
+        if self.EXPORT_VERSION in ('Oblivion', 'Fallout 3'):
+            if self.EXPORT_ANIMATION == 0:
+                self.anim_mode = 'manager'
+            elif self.EXPORT_ANIMATION == 1:
+                self.anim_mode = 'geometry'
+            elif self.EXPORT_ANIMATION == 2:
+                self.anim_mode = 'kf_only'
+            else:
+                self.anim_mode = 'legacy'
+        else:
+            self.anim_mode = 'legacy'
+        self.kf_only = (self.anim_mode == 'kf_only')
+        if self.kf_only:
+            # never flatten skin or build body meshes when only a .kf is wanted
+            self.EXPORT_FLATTENSKIN = False
+        if self.anim_mode == 'manager' and getattr(self, 'EXPORT_FLATTENSKIN', False):
+            self.logger.warning(
+                "Flatten Skin is not compatible with embedded animation"
+                " (NiControllerManager); disabling flatten skin.")
+            self.EXPORT_FLATTENSKIN = False
+        # bookkeeping filled while exporting bones / armatures
+        self._exported_armatures = []   # [(armature object, NiNode block)]
+        self._bone_nodes = {}           # armature name -> {bone name: NiNode}
+        self._last_kf_root = None
+
         # Normalize skinning config once, up front.
         # Oblivion's Lighting30 vertex constants reserve c31..c84 (54
         # registers) for BoneMatrix3, i.e. 18 3x4 bone matrices per partition.
@@ -211,6 +392,12 @@ class NifExport(NifImportExport):
                 "%d bones per partition exceeds the engine hardware limit"
                 " of 18; using 18." % self.EXPORT_BONESPERPARTITION)
             self.EXPORT_BONESPERPARTITION = 18
+        if (self.EXPORT_VERSION in ('Oblivion', 'Fallout 3')
+            and self.EXPORT_BONESPERVERTEX > 4):
+            self.logger.warning(
+                "%d bones per vertex exceeds the engine hardware limit"
+                " of 4; using 4." % self.EXPORT_BONESPERVERTEX)
+            self.EXPORT_BONESPERVERTEX = 4
 
         # update_skin_partition raises when padbones is set but the two bone
         # counts differ; disable it rather than aborting the whole export.
@@ -430,9 +617,12 @@ class NifExport(NifImportExport):
             #-----------------
 
             # if we exported animations, but no animation groups are defined,
-            # define a default animation group
+            # define a default animation group.  Oblivion/FO3 do not use the
+            # Morrowind-style 'Idle: Start/...' text groups: their text keys
+            # (start/end/...) are generated by the KF / controller-manager
+            # builders below.
             self.logger.info("Checking animation groups")
-            if not animtxt:
+            if not animtxt and self.EXPORT_VERSION not in ('Oblivion', 'Fallout 3'):
                 has_controllers = False
                 for block in self.blocks:
                     # has it a controller field?
@@ -482,7 +672,7 @@ class NifExport(NifImportExport):
             # oblivion skeleton export: check that all bones have a
             # transform controller and transform interpolator
             if self.EXPORT_VERSION in ("Oblivion", "Fallout 3") \
-                and self.filebase.lower() in ('skeleton', 'skeletonbeast'):
+                and self._is_skeleton_filename() and not self.kf_only:
                 # here comes everything that is Oblivion skeleton export
                 # specific
                 self.logger.info(
@@ -495,31 +685,17 @@ class NifExport(NifImportExport):
                             # controller on this bone; don't stack a second one.
                             if bone.get_controllers():
                                 continue
-                            ctrl = self.create_block("NiTransformController")
-                            interp = self.create_block("NiTransformInterpolator")
-
-                            ctrl.interpolator = interp
-                            bone.add_controller(ctrl)
-
-                            ctrl.flags = 12
-                            ctrl.frequency = 1.0
-                            ctrl.phase = 0.0
-                            ctrl.start_time = self.FLOAT_MAX
-                            ctrl.stop_time = self.FLOAT_MIN
-                            interp.translation.x = bone.translation.x
-                            interp.translation.y = bone.translation.y
-                            interp.translation.z = bone.translation.z
-                            scale, quat = bone.rotation.get_scale_quat()
-                            interp.rotation.x = quat.x
-                            interp.rotation.y = quat.y
-                            interp.rotation.z = quat.z
-                            interp.rotation.w = quat.w
-                            interp.scale = bone.scale
+                            self._add_default_rest_controller(bone)
+                anim_textextra = None
             else:
                 # here comes everything that should be exported EXCEPT
                 # for Oblivion skeleton exports
                 # export animation groups (not for skeleton.nif export!)
-                if animtxt:
+                # In manager mode text keys live in the NiControllerSequence
+                # blocks built later, not in a root NiTextKeyExtraData block.
+                use_manager = (self.anim_mode == 'manager'
+                               and self._manager_actions_available())
+                if animtxt and not use_manager:
                     anim_textextra = self.export_anim_groups(animtxt, root_block)
                 else:
                     anim_textextra = None
@@ -703,6 +879,14 @@ class NifExport(NifImportExport):
                 if self.egmdata:
                     self.egmdata.apply_scale(self.EXPORT_SCALE_CORRECTION)
 
+            # Oblivion/FO3 KF-only export: the KF builder samples the armature
+            # action directly and writes the .kf; no NIF mesh/collision/MOPP
+            # work is needed.
+            if self.kf_only and self._kf_new_builder_applicable():
+                self.write_oblivion_kf_file()
+                self.root_blocks = [self._last_kf_root]
+                return
+
             # generate mopps (must be done after applying scale!)
             if self.EXPORT_VERSION in ('Oblivion', 'Fallout 3'):
                 for block in self.blocks:
@@ -756,6 +940,27 @@ class NifExport(NifImportExport):
                 fade_root_block = NifFormat.BSFadeNode().deepcopy(root_block)
                 fade_root_block.replace_global_node(root_block, fade_root_block)
                 root_block = fade_root_block
+                # deepcopy created new block objects; refresh our animation
+                # bookkeeping by name so the controller manager references the
+                # blocks that are actually in the tree
+                name_to_node = {}
+                for n in root_block.tree():
+                    if isinstance(n, NifFormat.NiAVObject) and n.name \
+                        and n.name not in name_to_node:
+                        name_to_node[n.name] = n
+                for arm_name in self._bone_nodes.keys():
+                    old = self._bone_nodes[arm_name]
+                    self._bone_nodes[arm_name] = dict(
+                        (bname, name_to_node.get(nd.name, nd))
+                        for bname, nd in old.items())
+                self._exported_armatures = [
+                    (arm, name_to_node.get(node.name, node))
+                    for arm, node in self._exported_armatures]
+
+            # Oblivion/FO3 embedded animation: NiControllerManager graph
+            # (sequences = armature actions, MTTC = animated bone nodes)
+            if self.anim_mode == 'manager':
+                self.export_controller_manager(root_block)
 
             # figure out user version and user version 2
             if self.EXPORT_VERSION == "Oblivion":
@@ -1187,13 +1392,18 @@ class NifExport(NifImportExport):
         self.export_matrix(ob, space, node)
 
         if ob:
-            # export animation
-            if ob_ipo:
+            # export object-level animation (empties, doors, prop meshes).
+            # Armature pose animation is exported separately (as .kf or as
+            # NiControllerManager sequences); geometry-only exports never
+            # carry keyframe controllers.
+            if ob_ipo and self.anim_mode != 'geometry' \
+                and ob.getType() != 'Armature':
                 if any(
                     ob_ipo[b_channel]
                     for b_channel in (Ipo.OB_LOCX, Ipo.OB_ROTX, Ipo.OB_SCALEX)):
                     self.export_keyframes(ob_ipo, space, node)
-                self.export_object_vis_controller(b_object=ob, n_node=node)
+                if self.anim_mode != 'geometry':
+                    self.export_object_vis_controller(b_object=ob, n_node=node)
             # if it is a mesh, export the mesh as trishape children of
             # this ninode
             if (ob.getType() == 'Mesh'):
@@ -1204,12 +1414,761 @@ class NifExport(NifImportExport):
             # children of this ninode
             elif (ob.getType() == 'Armature'):
                 self.export_bones(ob, node)
+                self._armature_exported(ob, node)
+                if self.kf_only:
+                    # .kf export only needs the armature bones; skip meshes,
+                    # collision and materials parented to the armature
+                    return node
 
             # export all children of this empty/mesh/armature/bone
             # object as children of this NiNode
             self.export_children(ob, node)
 
         return node
+
+
+
+    # ------------------------------------------------------------------
+    # Oblivion / Fallout 3 animation export (KF + NiControllerManager)
+    # ------------------------------------------------------------------
+    def _is_skeleton_filename(self):
+        return self.filebase.lower().startswith('skeleton')
+
+    def _add_default_rest_controller(self, node, bone=None):
+        """Add the rest-pose default transform controller expected on
+        Oblivion skeleton bones (flags 12, FLOAT_MAX/FLOAT_MIN, no data)."""
+        if node.get_controllers():
+            return None
+        ctrl = self.create_block("NiTransformController", bone)
+        interp = self.create_block("NiTransformInterpolator", bone)
+        ctrl.interpolator = interp
+        node.add_controller(ctrl)
+        ctrl.flags = 12
+        ctrl.frequency = 1.0
+        ctrl.phase = 0.0
+        ctrl.start_time = self.FLOAT_MAX
+        ctrl.stop_time = self.FLOAT_MIN
+        interp.translation.x = node.translation.x
+        interp.translation.y = node.translation.y
+        interp.translation.z = node.translation.z
+        scale, quat = node.rotation.get_scale_quat()
+        quat = _normalize_quat(quat)
+        interp.rotation.x = quat.x
+        interp.rotation.y = quat.y
+        interp.rotation.z = quat.z
+        interp.rotation.w = quat.w
+        interp.scale = node.scale
+        return ctrl
+
+    def _armature_exported(self, arm_obj, node):
+        self._exported_armatures.append((arm_obj, node))
+        if arm_obj.name not in self._bone_nodes:
+            self._bone_nodes[arm_obj.name] = {}
+
+    def _get_ipo_curve(self, ipo, const):
+        if ipo is None:
+            return None
+        try:
+            return ipo[const]
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def _ipo_has_keys(self, ipo):
+        if ipo is None:
+            return False
+        try:
+            for curve in ipo:
+                if curve is None:
+                    continue
+                try:
+                    if len(curve.bezierPoints) > 0:
+                        return True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return False
+
+    def _action_bone_ipos(self, arm_obj, action):
+        """Return {bone_name: pose ipo} for bones of arm_obj keyed by action."""
+        if action is None:
+            return {}
+        try:
+            channels = action.getAllChannelIpos()
+        except Exception:
+            return {}
+        if not channels:
+            return {}
+        bones = arm_obj.getData().bones
+        bone_names = bones.keys()
+        result = {}
+        for name, ipo in channels.iteritems():
+            if name in bone_names and ipo is not None and self._ipo_has_keys(ipo):
+                result[name] = ipo
+        return result
+
+    def _action_frame_bounds(self, ipos, clip_scene=False):
+        """Min/max key frames over the pose ipos, as integers."""
+        lo = None
+        hi = None
+        for ipo in ipos.itervalues():
+            for curve in ipo:
+                if curve is None:
+                    continue
+                try:
+                    points = curve.bezierPoints
+                except Exception:
+                    continue
+                for bp in points:
+                    f = bp.pt[0]
+                    if lo is None or f < lo:
+                        lo = f
+                    if hi is None or f > hi:
+                        hi = f
+        if lo is None or hi is None:
+            return None
+        if clip_scene:
+            if lo < self.fstart - 1e-4 or hi > self.fend + 1e-4:
+                self.logger.warning(
+                    "Animation keys range [%g, %g] exceeds scene range [%g, %g];"
+                    " keys outside the scene range are ignored."
+                    % (lo, hi, self.fstart, self.fend))
+            lo = max(lo, self.fstart)
+            hi = min(hi, self.fend)
+            if hi < lo:
+                return None
+        f0 = int(math.ceil(lo - 1e-4))
+        f1 = int(math.floor(hi + 1e-4))
+        if f1 < f0:
+            f0 = int(round(lo))
+            f1 = max(f0, int(round(hi)))
+        return (f0, f1)
+
+    def _armature_actions(self, arm_obj, clip_scene=False):
+        """Return [(action, bone_ipos, f0, f1)] usable for this armature."""
+        active = arm_obj.getAction()
+        actions = []
+        if self.kf_only or not getattr(self, 'EXPORT_ANIM_ALL_ACTIONS', False):
+            if active is not None:
+                actions = [active]
+        else:
+            if active is not None:
+                actions.append(active)
+            try:
+                all_actions = Blender.Armature.NLA.GetActions()
+            except Exception:
+                all_actions = {}
+            for name in sorted(all_actions.keys()):
+                act = all_actions[name]
+                if act != active:
+                    actions.append(act)
+        out = []
+        for action in actions:
+            ipos = self._action_bone_ipos(arm_obj, action)
+            if not ipos:
+                continue
+            rng = self._action_frame_bounds(ipos, clip_scene=clip_scene)
+            if rng is None:
+                continue
+            out.append((action, ipos, rng[0], rng[1]))
+        return out
+
+    def _manager_actions_available(self):
+        for arm_obj, node in self._exported_armatures:
+            if self._armature_actions(arm_obj, clip_scene=False):
+                return True
+        return False
+
+    def _kf_new_builder_applicable(self):
+        if self.anim_mode != 'kf_only':
+            return False
+        for arm_obj, node in self._exported_armatures:
+            if self._action_bone_ipos(arm_obj, arm_obj.getAction()):
+                return True
+        return False
+
+    def _ordered_armature_bones(self, arm_obj):
+        """Deterministic hierarchy order of all bones (roots, then depth-first
+        children sorted by name)."""
+        bones = arm_obj.getData().bones
+        roots = [b for b in bones.values() if not b.parent]
+        roots.sort(key=lambda b: b.name)
+        ordered = []
+        visited = set()
+        def visit(bone):
+            if bone is None or bone.name in visited:
+                return
+            visited.add(bone.name)
+            ordered.append(bone)
+            children = [c for c in bone.children
+                        if c.parent is not None and c.parent.name == bone.name]
+            children.sort(key=lambda c: c.name)
+            for child in children:
+                visit(child)
+        for root in roots:
+            visit(root)
+        rest = [b for b in bones.values() if b.name not in visited]
+        rest.sort(key=lambda b: b.name)
+        ordered.extend(rest)
+        return ordered
+
+    def _default_anim_priority(self, embedded=False):
+        if getattr(self, 'EXPORT_ANIMPRIORITY', 0):
+            return int(self.EXPORT_ANIMPRIORITY)
+        # embedded manager sequences use the vanilla priority 0 (yields to
+        # KF layers); standalone KFs use the working-KF default 30.
+        return 0 if embedded else 30
+
+    def _bone_priority_for(self, arm_obj, bone, default):
+        if getattr(self, 'EXPORT_ANIM_DO_NOT_USE_BLENDER_PROPERTIES', False):
+            return default
+        try:
+            pose_bone = arm_obj.getPose().bones[bone.name]
+        except Exception:
+            return default
+        for constr in pose_bone.constraints:
+            if constr.name[:9].lower() == "priority:":
+                try:
+                    return int(constr.name[9:])
+                except ValueError:
+                    pass
+        return default
+
+    def _accum_root_name(self, arm_obj):
+        nodes = self._bone_nodes.get(arm_obj.name, {})
+        bones = arm_obj.getData().bones
+        candidates = []
+        for b in bones.values():
+            if b.name == 'Bip01':
+                candidates.append(b)
+        roots = [b for b in bones.values() if not b.parent]
+        roots.sort(key=lambda b: b.name)
+        candidates.extend(roots)
+        candidates.extend(sorted(bones.values(), key=lambda b: b.name))
+        for b in candidates:
+            node = nodes.get(b.name)
+            if node is not None:
+                return node.name
+        return None
+
+    def _cycle_for_base(self, base, default=2):
+        ov = str(getattr(self, 'EXPORT_ANIMCYCLE', '') or '').strip().lower()
+        if ov in ('loop', '0'):
+            return 0
+        if ov in ('reverse', '1'):
+            return 1
+        if ov in ('clamp', '2'):
+            return 2
+        if base is not None and base in ANIM_BASE_GROUPS:
+            return 0 if ANIM_BASE_GROUPS[base][1] else 2
+        return default
+
+    def _warn_missing_anim_notes(self, seq_name, keys):
+        base, suffix, matched = _anim_parse_name(seq_name)
+        if not matched:
+            return
+        required = ANIM_REQUIRED_NOTES.get(base, ())
+        if not required:
+            return
+        present = set()
+        for t, value in keys:
+            for tok in value.replace('\r\n', '\n').split():
+                present.add(tok.lower())
+        missing = [note for note in required if note not in present]
+        if missing:
+            self.logger.warning(
+                "Sequence '%s' is missing required text key(s): %s."
+                " Add them in an 'Anim' text buffer (one 'frame/Value' per"
+                " line); Oblivion may reject or misplay this animation."
+                % (seq_name, ', '.join(missing)))
+
+    def _lookup_text_buffer(self, names):
+        for name in names:
+            if not name:
+                continue
+            try:
+                txt = Blender.Text.Get(name)
+            except NameError:
+                txt = None
+            if txt is not None:
+                try:
+                    for line in txt.asLines():
+                        if line.strip():
+                            return txt, name
+                except Exception:
+                    pass
+        return None, None
+
+    def _parse_oblivion_text_keys(self, txt, txtname, f0, f1, seq_name):
+        """Parse the 'Anim' text buffer (frame/value per line) into NIF text
+        keys relative to the action start frame f0.  Falls back to start/end."""
+        stop = (f1 - f0) * self.fspeed
+        keys = []
+        if txt is not None:
+            for s in txt.asLines():
+                if not s.strip():
+                    continue
+                parts = s.split('/')
+                if len(parts) < 2:
+                    raise NifExportError(
+                        "Syntax error in %s buffer ('%s')" % (txtname, s))
+                try:
+                    frame = int(parts[0])
+                except ValueError:
+                    raise NifExportError(
+                        "Syntax error in %s buffer ('%s'): frame must be an"
+                        " integer" % (txtname, s))
+                value = parts[1].strip(' ')
+                for i in range(2, len(parts)):
+                    value = value + '\r\n' + parts[i].strip(' ')
+                if frame < f0 or frame > f1:
+                    self.logger.warning(
+                        "Text key %i in %s buffer outside animation range"
+                        " [%i, %i]; skipped." % (frame, txtname, f0, f1))
+                    continue
+                keys.append(((frame - f0) * self.fspeed, value))
+            keys.sort(key=lambda item: item[0])
+        if not keys:
+            keys = [(0.0, 'start'), (stop, 'end')]
+        else:
+            def _first_word(value):
+                toks = value.replace('\r\n', '\n').split()
+                if toks:
+                    return toks[0].lower()
+                return ''
+            has_start = False
+            has_end = False
+            for t, value in keys:
+                w = _first_word(value)
+                if w == 'start':
+                    has_start = True
+                elif w == 'end':
+                    has_end = True
+            if not has_start:
+                keys.insert(0, (0.0, 'start'))
+            if not has_end:
+                keys.append((stop, 'end'))
+        self._warn_missing_anim_notes(seq_name, keys)
+        return keys
+
+    def _text_buffer_names_for(self, action, is_active):
+        names = []
+        if is_active:
+            names.append("Anim")
+        names.append("Anim:" + action.name)
+        names.append("Anim." + action.name)
+        return names
+
+    def _curve_value(self, curve, default, frame):
+        if curve is None:
+            return default
+        try:
+            return curve[frame]
+        except Exception:
+            return default
+
+    def _identity_quat(self):
+        q = Blender.Mathutils.Quaternion()
+        q.w = 1.0
+        q.x = 0.0
+        q.y = 0.0
+        q.z = 0.0
+        return q
+
+    def _sample_bone_channel(self, ipo, bind_mat, extra_mat_inv, f0, f1):
+        """Sample one bone's pose ipo at every frame in [f0, f1].
+
+        Returns (rot_keys, trans_keys, scale_keys):
+          rot_keys   [(time, w, x, y, z)]   unit quats, hemisphere aligned
+          trans_keys [(time, x, y, z)]      NIF units (scale corrected)
+          scale_keys [(time, s)]
+        The rest/bind math matches the original export_keyframes formulas.
+        """
+        bind_scale, bind_rot, bind_trans = self.decompose_srt(bind_mat)
+        bind_quat = _normalize_quat(bind_rot.toQuat())
+        if extra_mat_inv is not None:
+            (extra_scale_inv, extra_rot_inv,
+             extra_trans_inv) = self.decompose_srt(extra_mat_inv)
+            extra_quat_inv = _normalize_quat(extra_rot_inv.toQuat())
+        else:
+            extra_scale_inv = 1.0
+            extra_rot_inv = Blender.Mathutils.Matrix([1, 0, 0], [0, 1, 0], [0, 0, 1])
+            extra_quat_inv = self._identity_quat()
+            extra_trans_inv = Blender.Mathutils.Vector(0.0, 0.0, 0.0)
+        qw_c = self._get_ipo_curve(ipo, Ipo.PO_QUATW)
+        qx_c = self._get_ipo_curve(ipo, Ipo.PO_QUATX)
+        qy_c = self._get_ipo_curve(ipo, Ipo.PO_QUATY)
+        qz_c = self._get_ipo_curve(ipo, Ipo.PO_QUATZ)
+        lx_c = self._get_ipo_curve(ipo, Ipo.PO_LOCX)
+        ly_c = self._get_ipo_curve(ipo, Ipo.PO_LOCY)
+        lz_c = self._get_ipo_curve(ipo, Ipo.PO_LOCZ)
+        sx_c = self._get_ipo_curve(ipo, Ipo.PO_SCALEX)
+        sy_c = self._get_ipo_curve(ipo, Ipo.PO_SCALEY)
+        sz_c = self._get_ipo_curve(ipo, Ipo.PO_SCALEZ)
+        rot_keys = []
+        trans_keys = []
+        scale_keys = []
+        prev_q = None
+        scale_corr = self.EXPORT_SCALE_CORRECTION
+        for frame in xrange(f0, f1 + 1):
+            t = (frame - f0) * self.fspeed
+            qc = Blender.Mathutils.Quaternion()
+            qc.w = self._curve_value(qw_c, 1.0, frame)
+            qc.x = self._curve_value(qx_c, 0.0, frame)
+            qc.y = self._curve_value(qy_c, 0.0, frame)
+            qc.z = self._curve_value(qz_c, 0.0, frame)
+            qc = _normalize_quat(qc)
+            q = Blender.Mathutils.CrossQuats(
+                Blender.Mathutils.CrossQuats(bind_quat, qc), extra_quat_inv)
+            q = _normalize_quat(q)
+            if prev_q is not None:
+                dot = (prev_q.w * q.w + prev_q.x * q.x
+                       + prev_q.y * q.y + prev_q.z * q.z)
+                if dot < 0.0:
+                    q.w = -q.w
+                    q.x = -q.x
+                    q.y = -q.y
+                    q.z = -q.z
+            prev_q = q
+            rot_keys.append((t, q.w, q.x, q.y, q.z))
+            lx = self._curve_value(lx_c, 0.0, frame)
+            ly = self._curve_value(ly_c, 0.0, frame)
+            lz = self._curve_value(lz_c, 0.0, frame)
+            sx = self._curve_value(sx_c, 1.0, frame)
+            sy = self._curve_value(sy_c, 1.0, frame)
+            sz = self._curve_value(sz_c, 1.0, frame)
+            sc = (sx + sy + sz) / 3.0
+            tv = Blender.Mathutils.Vector(lx, ly, lz)
+            tv *= bind_scale
+            tv *= bind_rot
+            tv += bind_trans
+            rot_c = qc.toMatrix()
+            tv += extra_trans_inv * rot_c * bind_rot * sc * bind_scale
+            tv *= scale_corr
+            trans_keys.append((t, tv.x, tv.y, tv.z))
+            scale_keys.append((t, sc * bind_scale * extra_scale_inv))
+        return rot_keys, trans_keys, scale_keys
+
+    def _static_bone_keys(self, node, stop):
+        """Constant rest-pose keys for a bone without an action channel."""
+        rest_scale, quat = node.rotation.get_scale_quat()
+        quat = _normalize_quat(quat)
+        if stop > 1e-6:
+            times = (0.0, stop)
+        else:
+            times = (0.0,)
+        trans = node.translation
+        rot_keys = [(t, quat.w, quat.x, quat.y, quat.z) for t in times]
+        trans_keys = [(t, trans.x, trans.y, trans.z) for t in times]
+        scale_keys = [(t, node.scale) for t in times]
+        return rot_keys, trans_keys, scale_keys
+
+    def _create_transform_interpolator(self, rot_keys, trans_keys, scale_keys,
+                                       node, b_obj=None):
+        interpolator = self.create_block("NiTransformInterpolator", b_obj)
+        data = self.create_block("NiTransformData", b_obj)
+        interpolator.data = data
+        rest_scale, rest_quat = node.rotation.get_scale_quat()
+        rest_quat = _normalize_quat(rest_quat)
+        interpolator.translation.x = node.translation.x
+        interpolator.translation.y = node.translation.y
+        interpolator.translation.z = node.translation.z
+        interpolator.rotation.x = rest_quat.x
+        interpolator.rotation.y = rest_quat.y
+        interpolator.rotation.z = rest_quat.z
+        interpolator.rotation.w = rest_quat.w
+        interpolator.scale = node.scale
+        # quaternion rotation keys
+        data.rotation_type = NifFormat.KeyType.LINEAR_KEY
+        data.num_rotation_keys = len(rot_keys)
+        data.quaternion_keys.update_size()
+        for i, key in enumerate(rot_keys):
+            k = data.quaternion_keys[i]
+            k.time = key[0]
+            k.value.w = key[1]
+            k.value.x = key[2]
+            k.value.y = key[3]
+            k.value.z = key[4]
+        # translations
+        data.translations.interpolation = NifFormat.KeyType.LINEAR_KEY
+        data.translations.num_keys = len(trans_keys)
+        data.translations.keys.update_size()
+        for i, key in enumerate(trans_keys):
+            k = data.translations.keys[i]
+            k.time = key[0]
+            k.value.x = key[1]
+            k.value.y = key[2]
+            k.value.z = key[3]
+        # scales
+        data.scales.interpolation = NifFormat.KeyType.LINEAR_KEY
+        data.scales.num_keys = len(scale_keys)
+        data.scales.keys.update_size()
+        for i, key in enumerate(scale_keys):
+            k = data.scales.keys[i]
+            k.time = key[0]
+            k.value = key[1]
+        return interpolator
+
+    def _create_text_keys_block(self, keys, b_obj=None):
+        textextra = self.create_block("NiTextKeyExtraData", b_obj)
+        textextra.num_text_keys = len(keys)
+        textextra.text_keys.update_size()
+        for i, item in enumerate(keys):
+            key = textextra.text_keys[i]
+            key.time = item[0]
+            key.value = item[1]
+        return textextra
+
+    def _build_ob_sequence(self, arm_obj, action, ipos, f0, f1, seq_name,
+                           cycle_type, is_embedded, manager, controller_block,
+                           palette, priority_default, targets):
+        """Build one NiControllerSequence with full keys for every bone."""
+        stop = (f1 - f0) * self.fspeed
+        is_active = (action == arm_obj.getAction())
+        txt, txtname = self._lookup_text_buffer(
+            self._text_buffer_names_for(action, is_active))
+        text_keys = self._parse_oblivion_text_keys(
+            txt, txtname or 'Anim', f0, f1, seq_name)
+        seq = self.create_block("NiControllerSequence")
+        seq.name = seq_name
+        seq.unknown_int_1 = 1
+        seq.weight = 1.0
+        seq.cycle_type = cycle_type
+        seq.frequency = 1.0
+        seq.start_time = 0.0
+        seq.stop_time = stop
+        seq.manager = manager
+        if getattr(self, 'EXPORT_ANIMTARGETNAME', ''):
+            seq.target_name = self.EXPORT_ANIMTARGETNAME
+        else:
+            seq.target_name = self._accum_root_name(arm_obj) or ''
+        seq.string_palette = palette
+        seq.text_keys = self._create_text_keys_block(text_keys)
+        bone_nodes = self._bone_nodes.get(arm_obj.name, {})
+        for bone in self._ordered_armature_bones(arm_obj):
+            node = bone_nodes.get(bone.name)
+            if node is None:
+                continue
+            if bone.name in ipos:
+                bind_mat = self.get_bone_rest_matrix(
+                    bone, 'BONESPACE', extra=False)
+                try:
+                    extra_inv = Blender.Mathutils.Matrix(
+                        self.get_bone_extra_matrix_inv(bone.name))
+                except KeyError:
+                    extra_inv = None
+                rot_keys, trans_keys, scale_keys = self._sample_bone_channel(
+                    ipos[bone.name], bind_mat, extra_inv, f0, f1)
+            else:
+                rot_keys, trans_keys, scale_keys = self._static_bone_keys(
+                    node, stop)
+            interp = self._create_transform_interpolator(
+                rot_keys, trans_keys, scale_keys, node, bone)
+            priority = self._bone_priority_for(
+                arm_obj, bone, priority_default)
+            cb = seq.add_controlled_block()
+            cb.interpolator = interp
+            if controller_block is not None:
+                cb.controller = controller_block
+            cb.priority = priority
+            cb.string_palette = palette
+            cb.set_node_name(node.name)
+            cb.set_controller_type("NiTransformController")
+            if targets is not None:
+                targets.append(node)
+        return seq
+
+    def _seq_identity_for_kf(self, action):
+        """Return (sequence_name, cycle_type) for a standalone .kf export."""
+        if getattr(self, 'EXPORT_ANIMSEQUENCENAME', ''):
+            seq_name = self.EXPORT_ANIMSEQUENCENAME
+        else:
+            seq_name, base = _anim_group_for_filebase(self.filebase)
+            if base is None:
+                self.logger.warning(
+                    "Unknown animation file name '%s'; using it as sequence"
+                    " name. Name the file <group>.nif (idle, forward,"
+                    " handtohandattackleft, ...) or set 'Anim Seq Name' to a"
+                    " valid AnimGroup." % self.filebase)
+        base2, suffix, matched = _anim_parse_name(seq_name)
+        cycle = self._cycle_for_base(base2 if matched else None, default=2)
+        return seq_name, cycle
+
+    def write_oblivion_kf_file(self):
+        """Build and write a standalone Oblivion/FO3 .kf from the first
+        exported armature with a usable active action."""
+        arm_obj = None
+        entry = None
+        for arm, node in self._exported_armatures:
+            action = arm.getAction()
+            ipos = self._action_bone_ipos(arm, action)
+            if not ipos:
+                continue
+            rng = self._action_frame_bounds(ipos, clip_scene=True)
+            if rng is None:
+                continue
+            arm_obj = arm
+            entry = (action, ipos, rng[0], rng[1])
+            break
+        if entry is None:
+            raise NifExportError(
+                "No armature action found for .kf export. Assign an action to"
+                " the armature with keyframes on its bones and try again.")
+        if len(self._exported_armatures) > 1:
+            self.logger.warning(
+                "Multiple armatures exported; .kf is built from '%s' only."
+                % arm_obj.name)
+        action, ipos, f0, f1 = entry
+        seq_name, cycle = self._seq_identity_for_kf(action)
+        palette = self.create_block("NiStringPalette")
+        seq = self._build_ob_sequence(
+            arm_obj, action, ipos, f0, f1, seq_name, cycle,
+            False, None, None, palette,
+            self._default_anim_priority(False), None)
+        if seq.target_name and seq.target_name != 'Bip01':
+            self.logger.warning(
+                "KF accum root is '%s' (expected 'Bip01' for Oblivion"
+                " actors). Set 'Anim Target Name' if this is wrong."
+                % seq.target_name)
+        # header: 20.0.0.5 (uv 11) by default; optional 20.0.0.4 (uv 10)
+        if self.EXPORT_VERSION == 'Oblivion' \
+            and getattr(self, 'EXPORT_KF_OLD_HEADER', False):
+            version = 0x14000004
+            user_version = 10
+            user_version2 = 11
+        elif self.EXPORT_VERSION == 'Oblivion':
+            version = self.version
+            user_version = 11
+            user_version2 = 11
+        else:  # Fallout 3
+            version = self.version
+            user_version = 11
+            user_version2 = 34
+        data = NifFormat.Data(version=version,
+                              user_version=user_version,
+                              user_version2=user_version2)
+        data.roots = [seq]
+        self.filename = Blender.sys.join(self.filepath, self.filebase + ".kf")
+        self.logger.info(
+            "Writing .kf file '%s' (sequence '%s', %g..%g s, cycle %i,"
+            " header 0x%08X)" % (self.filename, seq_name, seq.start_time,
+                                 seq.stop_time, cycle, version))
+        stream = open(self.filename, "wb")
+        try:
+            data.write(stream)
+        finally:
+            stream.close()
+        self._last_kf_root = seq
+        return seq
+
+    def _ensure_animated_bsx(self, root_block):
+        """Make sure BSXFlags has the Animated bit (bit 0) for a NIF that
+        carries a NiControllerManager."""
+        bsx = None
+        try:
+            extras = root_block.get_extra_datas()
+        except Exception:
+            extras = []
+        for extra in extras:
+            if isinstance(extra, NifFormat.BSXFlags):
+                bsx = extra
+                break
+        if bsx is not None:
+            bsx.integer_data = (bsx.integer_data or 0) | 1
+            return bsx
+        has_collision = False
+        for block in self.blocks.keys():
+            if isinstance(block, NifFormat.bhkCollisionObject):
+                has_collision = True
+                break
+        bsx = self.create_block("BSXFlags")
+        bsx.name = 'BSX'
+        if has_collision and getattr(self, 'EXPORT_OB_BSXFLAGS', 2):
+            bsx.integer_data = int(self.EXPORT_OB_BSXFLAGS) | 1
+        else:
+            bsx.integer_data = 1
+        root_block.add_extra_data(bsx)
+        return bsx
+
+    def export_controller_manager(self, root_block):
+        """Build an Oblivion/FO3 NiControllerManager graph on root_block:
+        root.Controller -> NiControllerManager -> NiMultiTargetTransformController
+        + one NiControllerSequence per armature action + object palette."""
+        specs = []
+        for arm_obj, arm_node in self._exported_armatures:
+            for (action, ipos, f0, f1) in self._armature_actions(
+                arm_obj, clip_scene=False):
+                specs.append((arm_obj, action, ipos, f0, f1))
+        if not specs:
+            return None
+        mgr = self.create_block("NiControllerManager")
+        mtc = self.create_block("NiMultiTargetTransformController")
+        root_block.add_controller(mgr)
+        mgr.next_controller = mtc
+        for ctrl in (mgr, mtc):
+            ctrl.frequency = 1.0
+            ctrl.phase = 0.0
+            ctrl.start_time = self.FLOAT_MAX
+            ctrl.stop_time = self.FLOAT_MIN
+            ctrl.target = root_block
+        mgr.flags = 12
+        mgr.cumulative = False
+        mtc.flags = 44
+        palette = self.create_block("NiStringPalette")
+        seqs = []
+        targets = []
+        default_priority = self._default_anim_priority(True)
+        for (arm_obj, action, ipos, f0, f1) in specs:
+            seq_name = action.name
+            base, suffix, matched = _anim_parse_name(seq_name)
+            cycle = self._cycle_for_base(base if matched else None, default=2)
+            seq = self._build_ob_sequence(
+                arm_obj, action, ipos, f0, f1, seq_name, cycle,
+                True, mgr, mtc, palette, default_priority, targets)
+            seqs.append(seq)
+        if not seqs:
+            return None
+        mgr.num_controller_sequences = len(seqs)
+        mgr.controller_sequences.update_size()
+        for i, seq in enumerate(seqs):
+            mgr.controller_sequences[i] = seq
+        # object palette: every named AV object in the exported tree
+        palette_block = self.create_block("NiDefaultAVObjectPalette")
+        try:
+            palette_block.unknown_int = 0
+        except AttributeError:
+            pass
+        names = []
+        seen = set()
+        for node in root_block.tree():
+            if isinstance(node, NifFormat.NiAVObject) \
+                and node.name and node.name not in seen:
+                seen.add(node.name)
+                names.append((node.name, node))
+        palette_block.num_objs = len(names)
+        palette_block.objs.update_size()
+        for i, item in enumerate(names):
+            palette_block.objs[i].name = item[0]
+            palette_block.objs[i].av_object = item[1]
+        mgr.object_palette = palette_block
+        # MTTC extra targets: every node referenced by a controlled block
+        # plus the root block
+        extra = []
+        extra_seen = set()
+        for node in list(targets) + [root_block]:
+            if id(node) in extra_seen:
+                continue
+            extra_seen.add(id(node))
+            extra.append(node)
+        mtc.num_extra_targets = len(extra)
+        mtc.extra_targets.update_size()
+        for i, node in enumerate(extra):
+            mtc.extra_targets[i] = node
+        self._ensure_animated_bsx(root_block)
+        self.logger.info(
+            "Exported NiControllerManager with %i sequence(s): %s"
+            % (len(seqs), ", ".join([s.name for s in seqs])))
+        return mgr
 
 
 
@@ -3121,52 +4080,30 @@ class NifExport(NifImportExport):
                 node.flags = 0x0002 # default for Morrowind bones
             self.export_matrix(bone, 'localspace', node) # rest pose
 
-            # --- DEFAULT CONTROLLER FIX (for Oblivion/FO3 geometry+animation) ---
-            # Add transform controller + interpolator to every bone that ends up
-            # without one. The old EXPORT_ANIMATION == 0 guard meant bones with
-            # no IPO were still left controller-less when animation WAS being
-            # exported (the case the fix is meant to protect). Skip bones that
-            # already have a controller, e.g. one added by the skeleton pass.
-            if (self.EXPORT_VERSION in ('Oblivion', 'Fallout 3') and
-                bone.name not in bones_ipo and
-                not node.get_controllers()):
-                ctrl = self.create_block("NiTransformController", bone)
-                interp = self.create_block("NiTransformInterpolator", bone)
-                ctrl.interpolator = interp
-                node.add_controller(ctrl)
-
-                ctrl.flags = 12
-                ctrl.frequency = 1.0
-                ctrl.phase = 0.0
-                ctrl.start_time = self.FLOAT_MAX
-                ctrl.stop_time = self.FLOAT_MIN
-
-                # Copy the node's current transform into the interpolator
-                interp.translation.x = node.translation.x
-                interp.translation.y = node.translation.y
-                interp.translation.z = node.translation.z
-                scale, quat = node.rotation.get_scale_quat()
-                interp.rotation.x = quat.x
-                interp.rotation.y = quat.y
-                interp.rotation.z = quat.z
-                interp.rotation.w = quat.w
-                interp.scale = node.scale
-
-            # bone rotations are stored in the IPO relative to the rest position
-            # so we must take the rest position into account
-            # (need original one, without extra transforms, so extra = False)
-            bonerestmat = self.get_bone_rest_matrix(bone, 'BONESPACE',
-                                                    extra = False)
-            try:
-                bonexmat_inv = Blender.Mathutils.Matrix(
-                    self.get_bone_extra_matrix_inv(bone.name))
-            except KeyError:
-                bonexmat_inv = Blender.Mathutils.Matrix()
-                bonexmat_inv.identity()
-            if bones_ipo.has_key(bone.name):
-                self.export_keyframes(
-                    bones_ipo[bone.name], 'localspace', node,
-                    bind_mat = bonerestmat, extra_mat_inv = bonexmat_inv)
+            # Default rest-pose controllers (Oblivion/FO3 skeleton contract):
+            #  - manager mode: every bone gets one (it is the base pose under
+            #    the NiControllerManager sequences)
+            #  - geometry-only skeleton*.nif exports: every bone gets one
+            #  - geometry-only body parts and KF-only exports: none
+            if self.EXPORT_VERSION in ('Oblivion', 'Fallout 3'):
+                if (self.anim_mode == 'manager'
+                    or (self.anim_mode == 'geometry'
+                        and self._is_skeleton_filename())):
+                    self._add_default_rest_controller(node, bone)
+            else:
+                # legacy games: export keyframes directly on the bone node
+                bonerestmat = self.get_bone_rest_matrix(bone, 'BONESPACE',
+                                                        extra = False)
+                try:
+                    bonexmat_inv = Blender.Mathutils.Matrix(
+                        self.get_bone_extra_matrix_inv(bone.name))
+                except KeyError:
+                    bonexmat_inv = Blender.Mathutils.Matrix()
+                    bonexmat_inv.identity()
+                if bones_ipo.has_key(bone.name):
+                    self.export_keyframes(
+                        bones_ipo[bone.name], 'localspace', node,
+                        bind_mat = bonerestmat, extra_mat_inv = bonexmat_inv)
 
             # does bone have priority value in NULL constraint?
             for constr in arm.getPose().bones[bone.name].constraints:
@@ -3175,6 +4112,9 @@ class NifExport(NifImportExport):
                     self.bone_priorities[
                         self.get_bone_name_for_nif(bone.name)
                         ] = int(constr.name[9:])
+
+        # remember bone nodes for the Oblivion KF / manager builders
+        self._bone_nodes[arm.name] = bones_node
 
         # now fix the linkage between the blocks
         for bone in bones.values():
